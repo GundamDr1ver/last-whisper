@@ -26,4 +26,9 @@ struct DictationHotKey {
         return stopOnRelease ? .stop : .none
     }
     mutating func suppressRelease() { consumed = true }
+    mutating func reset() {
+        pressedAt = nil
+        stopOnRelease = false
+        consumed = false
+    }
 }

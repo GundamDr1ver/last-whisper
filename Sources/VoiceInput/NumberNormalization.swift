@@ -7,10 +7,10 @@ actor NumberNormalization {
     static let shared = NumberNormalization()
     private var processor: UnsafeMutableRawPointer?
     private var protectedWords: NSRegularExpression?
-    private static let candidates = try! NSRegularExpression(pattern: #"(?:百分之)?[负正]?[零〇一二两三四五六七八九十百千万亿幺0-9]+(?:[点.][零〇一二两三四五六七八九十百千万亿幺0-9]+)*"#)
-    private static let literals = try! NSRegularExpression(pattern: #"https?://[^\s，。！？；、]+|www\.[^\s，。！？；、]+|`[^`\r\n]*`"#)
-    private static let prefix = try! NSRegularExpression(pattern: #"(?:(?:版本(?:号)?|数字|数值|编号|序号|型号|价格|金额|比例|利率|等于)(?:是|为)?|第)$"#)
-    private static let unit = try! NSRegularExpression(pattern: #"^(?:个|元|块|岁|年|月|日|号|小时|分钟|秒|毫秒|厘米|毫米|米|公里|克|千克|公斤|吨|摄氏度|度|倍|页|章|节|台|件|次|条|张|位|天|周|GB|MB|TB|KB|kg|km|cm|mm|%)"#)
+    private static let candidates = try? NSRegularExpression(pattern: #"(?:百分之)?[负正]?[零〇一二两三四五六七八九十百千万亿幺0-9]+(?:[点.][零〇一二两三四五六七八九十百千万亿幺0-9]+)*"#)
+    private static let literals = try? NSRegularExpression(pattern: #"https?://[^\s，。！？；、]+|www\.[^\s，。！？；、]+|`[^`\r\n]*`"#)
+    private static let prefix = try? NSRegularExpression(pattern: #"(?:(?:版本(?:号)?|数字|数值|编号|序号|型号|价格|金额|比例|利率|等于)(?:是|为)?|第)$"#)
+    private static let unit = try? NSRegularExpression(pattern: #"^(?:个|元|块|岁|年|月|日|号|小时|分钟|秒|毫秒|厘米|毫米|米|公里|克|千克|公斤|吨|摄氏度|度|倍|页|章|节|台|件|次|条|张|位|天|周|GB|MB|TB|KB|kg|km|cm|mm|%)"#)
     deinit { if let processor { wetext_destroy_processor(processor) } }
 
     func prepare() throws {
@@ -37,9 +37,10 @@ actor NumberNormalization {
         try prepare()
         guard let processor, let protectedWords else { throw Failure("数字转换引擎尚未就绪。") }
         let whole = NSRange(text.startIndex..., in: text)
-        let protected = (protectedWords.matches(in: text, range: whole) + Self.literals.matches(in: text, range: whole)).map(\.range)
+        guard let candidates = Self.candidates else { return text }
+        let protected = (protectedWords.matches(in: text, range: whole) + (Self.literals?.matches(in: text, range: whole) ?? [])).map(\.range)
         var output = text
-        for match in Self.candidates.matches(in: text, range: whole).reversed() {
+        for match in candidates.matches(in: text, range: whole).reversed() {
             try Task.checkCancellation()
             guard !protected.contains(where: { NSIntersectionRange($0, match.range).length > 0 }),
                   let range = Range(match.range, in: text) else { continue }
@@ -47,8 +48,8 @@ actor NumberNormalization {
             guard candidate.range(of: #"[零〇一二两三四五六七八九十百千万亿幺点负]"#, options: .regularExpression) != nil else { continue }
             let before = String(text[..<range.lowerBound].suffix(12)), after = String(text[range.upperBound...].prefix(12))
             let isolated = before.last?.isLetter != true && before.last?.isNumber != true && after.first?.isLetter != true && after.first?.isNumber != true
-            let cue = Self.prefix.firstMatch(in: before, range: NSRange(before.startIndex..., in: before)) != nil
-            let unit = Self.unit.firstMatch(in: after, range: NSRange(after.startIndex..., in: after)) != nil
+            let cue = Self.prefix?.firstMatch(in: before, range: NSRange(before.startIndex..., in: before)) != nil
+            let unit = Self.unit?.firstMatch(in: after, range: NSRange(after.startIndex..., in: after)) != nil
             let time = after.hasPrefix("点") && (after.hasPrefix("点钟") || after.hasPrefix("点整") || before.range(of: #"(?:上午|下午|中午|凌晨|早上|晚上)$"#, options: .regularExpression) != nil)
             // Bare 一点 and spoken ranges are ambiguous; preserve them unless numeric context is clear.
             guard isolated || cue || unit || time || candidate.contains("点") || candidate.hasPrefix("百分之") else { continue }

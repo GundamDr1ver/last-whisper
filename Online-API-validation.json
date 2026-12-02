@@ -1,0 +1,38 @@
+{
+  "version": "0.4.2",
+  "automatedTests": {
+    "passed": 33,
+    "failed": 0
+  },
+  "verified": [
+    "MiMo default ASR configuration",
+    "Live MiMo fixed-audio request returned: 你好，这是语音识别测试。Hello API test。",
+    "Qwen ASR preset",
+    "OpenAI-compatible chat audio and multipart ASR requests",
+    "MiMo SSE response parsing",
+    "UTF-8 network chunks split at byte boundaries",
+    "Plain JSON response compatibility",
+    "HTTP error handling without secret leakage",
+    "ASR key persistence by provider",
+    "Silence and short clicks do not upload",
+    "Sensitive deterministic audio gate without local model",
+    "Sleep and wake reset stuck F13 state, audio players, and active recording",
+    "Audio-device changes abort recording safely",
+    "Three-minute recording cap prevents runaway memory and upload size",
+    "No online polishing request or UI",
+    "No local ASR, Whisper, audio.cpp, Silero or CoreML assets in the package",
+    "Bundled number normalization smoke test",
+    "ZIP extraction and strict code-signature verification"
+  ],
+  "startupSmokeSeconds": 0.94,
+  "packageSizeBytes": 983199,
+  "packageSHA256": "1cbeee2a3c0291080c78d9dab4d1c9760a22983070c94e53abb0da00acea3571",
+  "notChecked": [
+    "Live microphone capture",
+    "Automatic insertion into a running target application"
+  ],
+  "notes": [
+    "The ASR endpoint receives one completed WAV after speech detection; its response is consumed as SSE.",
+    "ASR text is normalized with local number rules and inserted directly."
+  ]
+}

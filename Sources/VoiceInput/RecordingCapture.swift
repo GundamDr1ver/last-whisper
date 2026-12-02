@@ -3,6 +3,7 @@ import AVFoundation
 
 /// Convert microphone audio once; write privately on disk until recording stops.
 final class RecordingCapture: @unchecked Sendable {
+    static let maximumDuration: TimeInterval = 180
     let url: URL
     private var file: AVAudioFile?
     private let converter: AVAudioConverter
@@ -10,9 +11,17 @@ final class RecordingCapture: @unchecked Sendable {
     private let lock = NSLock()
     private var accepting = false
     private var finished = false
+    private var writtenSamples = 0
+    private let maximumSamples: Int
     private let onFailure: @Sendable (Error) -> Void
-    init(format: AVAudioFormat, url: URL, onFailure: @escaping @Sendable (Error) -> Void = { _ in }) throws {
+    init(
+        format: AVAudioFormat,
+        url: URL,
+        maximumDuration: TimeInterval = RecordingCapture.maximumDuration,
+        onFailure: @escaping @Sendable (Error) -> Void = { _ in }
+    ) throws {
         self.url = url; self.onFailure = onFailure
+        self.maximumSamples = max(1, Int(maximumDuration * 16000))
         guard let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false),
               let converter = AVAudioConverter(from: format, to: target) else { throw Failure("麦克风音频格式无法转换。") }
         self.target = target; self.converter = converter
@@ -31,7 +40,11 @@ final class RecordingCapture: @unchecked Sendable {
                 supplied = true; state.pointee = .haveData; return input
             }
             if status == .error { throw error ?? Failure("录音转换失败。") as NSError }
+            guard writtenSamples + Int(output.frameLength) <= maximumSamples else {
+                throw Failure("单次录音不能超过 3 分钟，请缩短后重试。")
+            }
             try file?.write(from: output)
+            writtenSamples += Int(output.frameLength)
         } catch { finished = true; file = nil; onFailure(error) }
     }
     func finish() { lock.lock(); defer { lock.unlock() }; finished = true; file = nil }
@@ -41,7 +54,7 @@ enum AudioSamples {
     static func load(_ url: URL) throws -> [Float] {
         let file = try AVAudioFile(forReading: url)
         guard file.length > 0 else { return [] }
-        guard file.length <= 16000 * 60 * 60 * 2,
+        guard file.length <= AVAudioFramePosition(RecordingCapture.maximumDuration * 16000 + 16000),
               let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)) else { throw Failure("录音过长或无法读取。") }
         try file.read(into: buffer)
         guard let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false),
@@ -58,13 +71,17 @@ enum AudioSamples {
 }
 
 enum RecordingRecognition {
-    static func transcribe(_ samples: [Float], settings: RecognitionSettings, key: String = "", session: URLSession = .shared) async throws -> String {
-        let decision = try await SpeechGate.shared.analyze(samples)
+    static func transcribe(
+        _ samples: [Float],
+        settings: OnlineSettings,
+        key: String,
+        session: URLSession = .shared
+    ) async throws -> String {
+        let decision = await SpeechGate.shared.analyze(samples)
         guard let first = decision.ranges.first, let last = decision.ranges.last else { return "" }
         let speech = Array(samples[first.lowerBound..<last.upperBound])
         try Task.checkCancellation()
-        if settings.mode == .local { return try await LocalRecognition.shared.transcribe(speech, choice: settings.local) }
-        return try await CloudRecognition.transcribe(speech, model: settings.cloud, key: key, session: session)
+        return try await CloudRecognition.transcribe(speech, settings: settings, key: key, session: session)
     }
 }
 

@@ -13,13 +13,11 @@ enum Keychain {
     private static let cache = CredentialCache()
     static let service = "local.voiceinput.api"
     static func read(account: String, interactive: Bool = false) -> String {
-        if ProcessInfo.processInfo.arguments.contains("--whisper-smoke") || ProcessInfo.processInfo.arguments.contains("--capture-smoke") { return "" }
         if let value = cache.get(account) { return value }
         var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
         if !interactive {
             let context = LAContext(); context.interactionNotAllowed = true
             query[kSecUseAuthenticationContext as String] = context
-            query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
         }
         var item: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return "" }

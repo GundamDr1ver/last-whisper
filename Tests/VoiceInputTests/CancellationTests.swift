@@ -42,6 +42,15 @@ final class CancellationTests: XCTestCase {
         key.suppressRelease()
         XCTAssertEqual(key.release(now: 1.1), .none)
     }
+    func testResetClearsStuckKeyAfterSleep() {
+        var key = DictationHotKey()
+        _ = key.press(idle: true, recording: false, now: 0)
+        XCTAssertNotNil(key.pressedAt)
+        key.reset()
+        XCTAssertNil(key.pressedAt)
+        XCTAssertEqual(key.release(now: 1), .none)
+        XCTAssertEqual(key.press(idle: true, recording: false, now: 2), .start)
+    }
     @MainActor func testCancelDiscardsTextWithoutChangingClipboardInEveryActivePhase() {
         let model = DictationModel()
         let clipboardVersion = NSPasteboard.general.changeCount
@@ -83,5 +92,25 @@ final class CancellationTests: XCTestCase {
         XCTAssertEqual(model.phase, .recording)
         XCTAssertEqual(model.text, "next recording")
         model.cancelRecording()
+    }
+    @MainActor func testSleepAndWakeResetActiveStateAndAttention() {
+        let model = DictationModel()
+        model.phase = .processing
+        model.text = "休眠时丢弃"
+        model.timingSummary = "旧计时"
+        model.needsAttention = true
+        model.hotKeyPressed()
+        model.prepareForSleep()
+        XCTAssertEqual(model.phase, .idle)
+        XCTAssertEqual(model.text, "")
+        XCTAssertEqual(model.timingSummary, "")
+        XCTAssertFalse(model.needsAttention)
+        XCTAssertTrue(model.message.contains("按 F13"))
+
+        model.needsAttention = true
+        model.recoverAfterWake()
+        XCTAssertEqual(model.phase, .idle)
+        XCTAssertFalse(model.needsAttention)
+        XCTAssertTrue(model.message.contains("按 F13"))
     }
 }

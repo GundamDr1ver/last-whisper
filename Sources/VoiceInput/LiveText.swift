@@ -100,11 +100,13 @@ final class DictationDelivery {
         return result
     }
     private func focused(_ application: AXUIElement) -> AXUIElement? {
-        guard let result = attribute(application, kAXFocusedUIElementAttribute), CFGetTypeID(result) == AXUIElementGetTypeID() else { return nil }
+        guard let result = attribute(application, kAXFocusedUIElementAttribute),
+              CFGetTypeID(result) == AXUIElementGetTypeID() else { return nil }
         return (result as! AXUIElement)
     }
     private func selected(_ element: AXUIElement) -> NSRange? {
-        guard let value = attribute(element, kAXSelectedTextRangeAttribute), CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        guard let value = attribute(element, kAXSelectedTextRangeAttribute),
+              CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         var range = CFRange()
         guard AXValueGetValue(value as! AXValue, .cfRange, &range) else { return nil }
         return NSRange(location: range.location, length: range.length)

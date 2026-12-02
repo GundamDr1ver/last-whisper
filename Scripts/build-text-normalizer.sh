@@ -7,7 +7,10 @@ CMAKE="${CMAKE:-$(command -v cmake || true)}"
 if [[ -z "$CMAKE" && -x "$HOME/.local/bin/cmake" ]]; then CMAKE="$HOME/.local/bin/cmake"; fi
 [[ -n "$CMAKE" ]] || { print '需要 CMake 3.20+。'; exit 1; }
 mkdir -p "$TEXT_ROOT"
-if [[ ! -d "$TEXT_ROOT/source/.git" ]]; then git clone --no-checkout https://github.com/wenet-e2e/WeTextProcessing.git "$TEXT_ROOT/source"; fi
+if ! git -C "$TEXT_ROOT/source" rev-parse --git-dir >/dev/null 2>&1; then
+    rm -rf "$TEXT_ROOT/source"
+    git clone --no-checkout https://github.com/wenet-e2e/WeTextProcessing.git "$TEXT_ROOT/source"
+fi
 if ! git -C "$TEXT_ROOT/source" cat-file -e "$REVISION^{commit}" 2>/dev/null; then git -C "$TEXT_ROOT/source" fetch origin "$REVISION"; fi
 git -C "$TEXT_ROOT/source" checkout --detach "$REVISION"
 "$CMAKE" -S "$TEXT_ROOT/source/runtime" -B "$TEXT_ROOT/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DBUILD_SHARED_LIBS=OFF
