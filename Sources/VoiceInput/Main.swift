@@ -9,38 +9,6 @@ struct VoiceInputApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     var body: some Scene {
         Settings { SettingsView(model: delegate.model).frame(width: 560, height: 460).padding(24) }.defaultLaunchBehavior(.suppressed)
-        MenuBarExtra {
-            StatusMenu(model: delegate.model)
-        } label: {
-            StatusIcon(model: delegate.model)
-        }
-    }
-}
-
-struct StatusIcon: View {
-    @ObservedObject var model: DictationModel
-    var body: some View {
-        Image(nsImage: SpeakeasyBrand.menuIcon)
-            .renderingMode(.template)
-            .foregroundStyle(model.recording ? Color.red : model.needsAttention ? Color.orange : Color.primary)
-            .opacity(model.busy ? 0.55 : 1)
-            .accessibilityLabel(model.recording ? "speakeasy：正在录音" : "speakeasy")
-    }
-}
-
-struct StatusMenu: View {
-    @ObservedObject var model: DictationModel
-    @Environment(\.openSettings) private var openSettings
-    var body: some View {
-        Text(model.message)
-        if !model.timingSummary.isEmpty { Text(model.timingSummary).font(.caption) }
-        Divider()
-        Button(model.recording ? "停止录音 · F13" : "开始录音 · F13") { model.toggle() }.disabled(model.busy)
-        Divider()
-        Button("设置…") { NSApp.activate(ignoringOtherApps: true); openSettings() }.keyboardShortcut(",")
-        Button("授权辅助功能…") { model.requestAccessibility() }
-        Divider()
-        Button("退出 speakeasy") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
 }
 
@@ -53,7 +21,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var observation: AnyCancellable?
     private var dismissTask: Task<Void, Never>?
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var statusItem: NSStatusItem?
+    private var statusMenu: NSMenu?
+    private var statusObservation: AnyCancellable?
+    private var settingsWindow: NSWindow?
+    private var lastPresentedAttentionMessage: String?
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppLog.shared.startMaintenance()
         AppLog.shared.info(
             "Launch version=\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown") log=\(AppLog.shared.fileURL.path)"
         )
@@ -103,8 +77,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         registerHotKey()
+        configureStatusItem()
         observation = model.$phase.receive(on: RunLoop.main).sink { [weak self] phase in
             self?.updatePanel(phase)
+            self?.updateStatusItem()
         }
         workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification,
@@ -121,6 +97,107 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             MainActor.assumeIsolated { self?.model.recoverAfterWake() }
         })
     }
+    private func configureStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        guard let button = item.button else { return }
+        button.image = SpeakeasyBrand.menuIcon
+        button.imagePosition = .imageOnly
+        button.toolTip = "speakeasy"
+        button.setAccessibilityLabel("speakeasy")
+        let menu = NSMenu()
+        item.menu = menu
+        statusItem = item
+        statusMenu = menu
+        statusObservation = model.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async { self?.updateStatusItem() }
+            }
+        updateStatusItem()
+    }
+
+    private func updateStatusItem() {
+        guard let button = statusItem?.button, let menu = statusMenu else { return }
+        button.contentTintColor = model.recording ? .systemRed : model.needsAttention ? .systemOrange : nil
+        button.alphaValue = model.busy ? 0.55 : 1
+        let accessibility = model.recording ? "speakeasy：正在录音" : "speakeasy"
+        button.setAccessibilityLabel(accessibility)
+        button.toolTip = accessibility
+
+        menu.removeAllItems()
+        let status = NSMenuItem(title: model.message, action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        menu.addItem(status)
+        if !model.timingSummary.isEmpty {
+            let timing = NSMenuItem(title: model.timingSummary, action: nil, keyEquivalent: "")
+            timing.isEnabled = false
+            menu.addItem(timing)
+        }
+        menu.addItem(.separator())
+        let toggleTitle = model.recording ? "停止录音 · F13" : "开始录音 · F13"
+        let toggle = NSMenuItem(title: toggleTitle, action: #selector(toggleDictation), keyEquivalent: "")
+        toggle.target = self
+        toggle.isEnabled = !model.busy
+        menu.addItem(toggle)
+        menu.addItem(.separator())
+        let settings = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
+        settings.target = self
+        menu.addItem(settings)
+        let accessibilityItem = NSMenuItem(title: "授权辅助功能…", action: #selector(requestAccessibility), keyEquivalent: "")
+        accessibilityItem.target = self
+        menu.addItem(accessibilityItem)
+        let logs = NSMenuItem(title: "打开日志文件夹", action: #selector(openLogs), keyEquivalent: "")
+        logs.target = self
+        menu.addItem(logs)
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: "退出 speakeasy", action: #selector(quitApplication), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+
+        if model.needsAttention, model.message.localizedCaseInsensitiveContains("麦克风") {
+            if lastPresentedAttentionMessage != model.message {
+                lastPresentedAttentionMessage = model.message
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    self?.statusItem?.button?.performClick(nil)
+                }
+            }
+        } else if !model.needsAttention {
+            lastPresentedAttentionMessage = nil
+        }
+    }
+
+    @objc private func toggleDictation() { model.toggle() }
+    @objc private func openSettings() {
+        AppLog.shared.info("Open settings requested")
+        if let settingsWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            settingsWindow.makeKeyAndOrderFront(nil)
+            return
+        }
+        let content = SettingsView(model: model)
+            .frame(width: 560, height: 460)
+            .padding(24)
+            .background(Color(nsColor: .windowBackgroundColor))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 608, height: 508),
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "speakeasy 设置"
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: content)
+        window.center()
+        window.delegate = self
+        settingsWindow = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+    @objc private func requestAccessibility() { model.requestAccessibility() }
+    @objc private func openLogs() {
+        NSWorkspace.shared.open(AppLog.shared.fileURL.deletingLastPathComponent())
+    }
+    @objc private func quitApplication() { NSApp.terminate(nil) }
     private func renderSettingsPreview() {
         let directory = ProcessInfo.processInfo.environment["VOICEINPUT_UI_REPORT"] ?? "/private/tmp"
         let draft = SettingsDraft()
@@ -154,12 +231,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     private func updatePanel(_ phase: DictationModel.Phase) {
         dismissTask?.cancel()
-        guard phase != .idle else {
+        let shouldShow = phase != .idle
+        guard shouldShow else {
             guard panel?.isVisible == true else { return }
             if model.wasCancelled { panel?.orderOut(nil); return }
             dismissTask = Task { @MainActor [weak self] in
-                do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
-                guard self?.model.phase == .idle else { return }
+                do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+                guard self?.model.phase != .recording, self?.model.phase != .preparing else { return }
                 self?.panel?.orderOut(nil)
             }
             return
@@ -221,7 +299,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }, events.count, events.baseAddress, Unmanaged.passUnretained(self).toOpaque(), &handler)
         }
         let result = RegisterEventHotKey(UInt32(kVK_F13), 0, EventHotKeyID(signature: 0x564F4943, id: 1), GetApplicationEventTarget(), 0, &hotKey)
-        if result != noErr { model.message = "F13 已被占用，请通过菜单栏开始录音。" }
+        if result != noErr {
+            model.message = "F13 已被占用，请通过菜单栏开始录音。"
+            AppLog.shared.error("RegisterEventHotKey failed status=\(result)")
+        } else {
+            AppLog.shared.info("RegisterEventHotKey succeeded key=F13")
+        }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -237,6 +320,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
         workspaceObservers.removeAll()
+        statusObservation?.cancel()
+        statusItem = nil
     }
 }
 
@@ -316,7 +401,7 @@ final class DictationModel: ObservableObject {
         wasCancelled = false
         needsAttention = false; text = ""; timingSummary = ""
         resetAudioPlayers()
-        message = "正在准备麦克风…"; phase = .preparing
+        message = "正在检查麦克风…"; phase = .preparing
         AppLog.shared.info("Start requested")
         let requestedAt = ProcessInfo.processInfo.systemUptime
         let id = UUID(); session = id; settings = .load()
@@ -333,7 +418,9 @@ final class DictationModel: ObservableObject {
             guard AXIsProcessTrusted() else { throw Failure("请先授予辅助功能权限。") }
             guard !IsSecureEventInputEnabled(), let front = NSWorkspace.shared.frontmostApplication,
                   front.processIdentifier != ProcessInfo.processInfo.processIdentifier else { throw Failure("请先点击目标文字框，再按 F13。") }
-            let engine = AVAudioEngine()
+            let prepared = try await AudioEnginePreparer.prepare()
+            guard session == id, phase == .preparing, !Task.isCancelled else { return }
+            let engine = prepared.engine
             engineObserver = NotificationCenter.default.addObserver(
                 forName: .AVAudioEngineConfigurationChange,
                 object: engine,
@@ -344,7 +431,8 @@ final class DictationModel: ObservableObject {
                     self.failRecording(Failure("音频设备已切换，请重新按 F13。"))
                 }
             }
-            let input = engine.inputNode; let format = input.outputFormat(forBus: 0)
+            let input = engine.inputNode
+            let format = prepared.format
             AppLog.shared.info(
                 "Audio format sampleRate=\(format.sampleRate) channels=\(format.channelCount) commonFormat=\(format.commonFormat.rawValue)"
             )
@@ -382,7 +470,11 @@ final class DictationModel: ObservableObject {
                 }
             }
             tapInstalled = true
-            self.engine = engine; engine.prepare(); try engine.start()
+            self.engine = engine
+            message = "正在启动麦克风…"
+            AppLog.shared.info("Starting audio engine")
+            try await AudioEnginePreparer.start(engine)
+            guard session == id, phase == .preparing, !Task.isCancelled else { return }
             phase = .recording; message = "正在录音 · 再按 F13 停止并输入"
             AppLog.shared.info("Audio engine started")
             if stopCue?.isPlaying == true { stopCue?.stop() }
@@ -398,6 +490,8 @@ final class DictationModel: ObservableObject {
             }
         } catch {
             AppLog.shared.error("Start failed: \(error.localizedDescription)")
+            self.engine = nil
+            tapInstalled = false
             failRecording(error)
         }
     }

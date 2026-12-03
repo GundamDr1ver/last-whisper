@@ -1,7 +1,7 @@
 {
-  "version": "0.4.3",
+  "version": "0.4.6",
   "automatedTests": {
-    "passed": 40,
+    "passed": 41,
     "failed": 0
   },
   "verified": [
@@ -22,16 +22,21 @@
     "Three-minute recording cap prevents runaway memory and upload size",
     "Manual keychain save and explicit key deletion",
     "Pure AppKit overlay cancel path avoids the observed SwiftUI crash",
+    "Native NSStatusItem menu launched and opened successfully",
+    "Settings window opens through the standard application Settings command",
+    "Missing or unresponsive microphone fails within a two-second hard timeout",
+    "Recording overlay stays visible through recognition and hides approximately 80 ms after text delivery",
     "Three 0.4.2 crash reports traced to SwiftUI Button gesture execution",
     "Diagnostic logging writes outside the app bundle",
+    "Log maintenance retains only ERROR lines at launch and every 24 hours",
     "No online polishing request or UI",
     "No local ASR, Whisper, audio.cpp, Silero or CoreML assets in the package",
     "Bundled number normalization smoke test",
     "ZIP extraction and strict code-signature verification"
   ],
-  "startupSmokeSeconds": 0.57,
-  "packageSizeBytes": 992877,
-  "packageSHA256": "27da8f039a51c57b0d1f85dc13564b8f0cd6e9e9d8705e3005ec18f121e3a0c2",
+  "startupSmokeSeconds": 0.50,
+  "packageSizeBytes": 997914,
+  "packageSHA256": "b6355896cd90f043dad287652679b456d3e2b24364e06fb9a417d04f27bec606",
   "notChecked": [
     "Live microphone capture",
     "Automatic insertion into a running target application"

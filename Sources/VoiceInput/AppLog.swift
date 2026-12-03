@@ -6,6 +6,7 @@ final class AppLog: @unchecked Sendable {
     private let lock = NSLock()
     private let directory: URL
     private let disabled: Bool
+    private var maintenanceTask: Task<Void, Never>?
     let fileURL: URL
 
     private init() {
@@ -19,11 +20,32 @@ final class AppLog: @unchecked Sendable {
     }
 
     func info(_ message: String) {
-        write("INFO", message)
+        #if DEBUG
+        fputs("[INFO] \(message)\n", stderr)
+        #endif
     }
 
     func error(_ message: String) {
         write("ERROR", message)
+    }
+
+    func startMaintenance() {
+        guard !disabled else { return }
+        maintain()
+        guard maintenanceTask == nil else { return }
+        maintenanceTask = Task.detached { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(86_400)) } catch { return }
+                self?.maintain()
+            }
+        }
+    }
+
+    static func errorOnly(_ text: String) -> String {
+        text.split(whereSeparator: \.isNewline)
+            .filter { $0.contains(" [ERROR] ") }
+            .map { String($0) + "\n" }
+            .joined()
     }
 
     private func write(_ level: String, _ message: String) {
@@ -54,6 +76,24 @@ final class AppLog: @unchecked Sendable {
         let previous = directory.appendingPathComponent("speakeasy.log.1")
         try? FileManager.default.removeItem(at: previous)
         try? FileManager.default.moveItem(at: fileURL, to: previous)
+    }
+
+    private func maintain() {
+        lock.lock()
+        defer { lock.unlock() }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let previous = directory.appendingPathComponent("speakeasy.log.1")
+            var errors = ""
+            for url in [previous, fileURL] where FileManager.default.fileExists(atPath: url.path) {
+                errors += Self.errorOnly(try String(contentsOf: url, encoding: .utf8))
+            }
+            try Data(errors.utf8).write(to: fileURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            try? FileManager.default.removeItem(at: previous)
+        } catch {
+            fputs("speakeasy log maintenance failure: \(error.localizedDescription)\n", stderr)
+        }
     }
 
     private static func timestamp() -> String {
