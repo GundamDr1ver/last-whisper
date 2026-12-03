@@ -1,1 +1,1 @@
-c9d9b6d002d3d1d132974cdace6449e5f1f5b3a4d4972d0d5d7b7f8f14abb012  speakeasy-0.4.2-macos-arm64.zip
+27da8f039a51c57b0d1f85dc13564b8f0cd6e9e9d8705e3005ec18f121e3a0c2  speakeasy-0.4.3-macos-arm64.zip

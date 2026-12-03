@@ -1,23 +1,15 @@
 import SwiftUI
 import AppKit
 
-private actor KeychainWrites {
-    static let shared = KeychainWrites()
-    func save(_ value: String, account: String, writer: @Sendable (String, String) -> Bool) -> Bool {
-        writer(value, account)
-    }
-}
-
 @MainActor
 final class SettingsDraft: ObservableObject {
     @Published var selection = OnlineSettings.load()
     @Published var keys: [String: String] = [:]
     @Published var status = ""
     @Published var testingASR = false
-    @Published private(set) var savingKeys: Set<String> = []
     @Published private(set) var savedFingerprint: [String] = []
+    @Published private(set) var savedKeys: [String: String] = [:]
     private let writeKey: @Sendable (String, String) -> Bool
-    private var keyTasks: [String: Task<Void, Never>] = [:]
     private var loading = false
 
     init(writeKey: @escaping @Sendable (String, String) -> Bool = { Keychain.save($0, account: $1) }) {
@@ -31,8 +23,16 @@ final class SettingsDraft: ObservableObject {
             selection.asrModel
         ]
     }
-    var dirty: Bool { loading && fingerprint != savedFingerprint }
+    var dirty: Bool {
+        guard loading else { return false }
+        return fingerprint != savedFingerprint ||
+            currentKey != (savedKeys[selection.asrKeyAccount] ?? "")
+    }
     var busy: Bool { testingASR }
+    var hasSavedKey: Bool { !(savedKeys[selection.asrKeyAccount] ?? "").isEmpty }
+    private var currentKey: String {
+        (keys[selection.asrKeyAccount] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     func load(defaults: UserDefaults = .standard) {
         guard !loading else { return }
@@ -45,10 +45,10 @@ final class SettingsDraft: ObservableObject {
         readKey: @escaping @Sendable (String) -> String = { Keychain.read(account: $0) }
     ) async {
         let account = selection.asrKeyAccount
-        if keys[account] == nil {
-            let value = await Task.detached { readKey(account) }.value
-            if keys[account] == nil { keys[account] = value }
-        }
+        guard savedKeys[account] == nil else { return }
+        let value = await Task.detached { readKey(account) }.value
+        savedKeys[account] = value
+        if keys[account] == nil { keys[account] = value }
     }
 
     var asrProviderBinding: Binding<String> {
@@ -67,30 +67,14 @@ final class SettingsDraft: ObservableObject {
 
     func editKey(_ value: String, account: String) {
         keys[account] = value
-        keyTasks[account]?.cancel()
-        let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else {
-            savingKeys.remove(account)
-            status = "密钥尚未填写；已存密钥不会因清空输入框而删除。"
-            return
-        }
-        savingKeys.insert(account)
-        keyTasks[account] = Task {
-            do {
-                try await Task.sleep(for: .milliseconds(650))
-                try Task.checkCancellation()
-            } catch {
-                return
-            }
-            let ok = await KeychainWrites.shared.save(value, account: account, writer: writeKey)
-            guard self.keys[account]?.trimmingCharacters(in: .whitespacesAndNewlines) == value else { return }
-            self.savingKeys.remove(account)
-            self.status = ok ? "密钥已自动保存。" : "密钥保存失败，请允许系统钥匙串访问后重新输入。"
-        }
+        AppLog.shared.info("Key edited account=\(account) empty=\(value.isEmpty)")
+        status = "密钥尚未保存，请点击“保存设置”。"
     }
 
-    func save(defaults: UserDefaults = .standard) {
-        guard !(keys[selection.asrKeyAccount] ?? "").isEmpty else {
+    func save(defaults: UserDefaults = .standard) async {
+        let account = selection.asrKeyAccount
+        let key = currentKey
+        guard !key.isEmpty else {
             status = "请填写 ASR API 密钥。"
             return
         }
@@ -100,9 +84,44 @@ final class SettingsDraft: ObservableObject {
             status = error.localizedDescription
             return
         }
+        let writer = writeKey
+        let saved = await Task.detached { writer(key, account) }.value
+        guard saved else {
+            status = "密钥保存失败，请允许系统钥匙串访问后重试。"
+            AppLog.shared.error("Keychain save failed for account=\(account)")
+            return
+        }
+        guard selection.asrKeyAccount == account, currentKey == key else {
+            savedKeys[account] = key
+            status = "密钥在保存期间发生变化，请再次保存。"
+            return
+        }
         selection.save(defaults)
+        keys[account] = key
+        savedKeys[account] = key
         savedFingerprint = fingerprint
         status = "设置已保存，下次录音生效。"
+        AppLog.shared.info("Settings saved provider=\(selection.asrProviderID)")
+    }
+
+    func clearSavedKey(readKey _: @escaping @Sendable (String) -> String = { Keychain.read(account: $0) }) async {
+        let account = selection.asrKeyAccount
+        let writer = writeKey
+        let cleared = await Task.detached { writer("", account) }.value
+        guard cleared else {
+            status = "清空密钥失败，请允许系统钥匙串访问后重试。"
+            AppLog.shared.error("Keychain delete failed for account=\(account)")
+            return
+        }
+        guard selection.asrKeyAccount == account else {
+            savedKeys[account] = ""
+            status = "已清空原服务的密钥。"
+            return
+        }
+        keys[account] = ""
+        savedKeys[account] = ""
+        status = "已清空当前服务的密钥。"
+        AppLog.shared.info("Keychain key cleared account=\(account)")
     }
 
     func testASR() async {
@@ -179,6 +198,16 @@ struct SettingsView: View {
                         SecureField("API 密钥", text: draft.keyBinding(draft.selection.asrKeyAccount))
                     }
                     HStack {
+                        Text("密钥仅在点击“保存设置”后写入")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("清空已保存密钥", role: .destructive) {
+                            Task { await draft.clearSavedKey() }
+                        }
+                        .disabled(!draft.hasSavedKey || draft.busy)
+                    }
+                    HStack {
                         if draft.testingASR { ProgressView().controlSize(.small) }
                         Spacer()
                         Button("测试 ASR API") { Task { await draft.testASR() } }
@@ -188,15 +217,15 @@ struct SettingsView: View {
                 .padding(8)
             }
 
-            Text("密钥输入后会自动保存/更新至系统钥匙串")
+            Text("密钥保存在系统钥匙串；修改后需手动保存")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
             HStack {
                 Spacer()
-                Button("保存设置") { draft.save() }
+            Button("保存设置") { Task { await draft.save() } }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!draft.dirty || draft.busy || !draft.savingKeys.isEmpty)
+                    .disabled(!draft.dirty || draft.busy)
                     .keyboardShortcut(.defaultAction)
             }
 
@@ -205,6 +234,16 @@ struct SettingsView: View {
                 .foregroundStyle(draft.status.contains("失败") ? Color.orange : Color.secondary)
                 .lineLimit(3)
                 .frame(height: 44, alignment: .topLeading)
+            HStack {
+                Text("诊断日志：~/.speakeasy/logs/speakeasy.log")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("打开日志文件夹") {
+                    NSWorkspace.shared.open(AppLog.shared.fileURL.deletingLastPathComponent())
+                }
+                .font(.caption)
+            }
         }
         .textFieldStyle(.roundedBorder)
         .task {

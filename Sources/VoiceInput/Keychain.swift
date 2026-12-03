@@ -20,23 +20,44 @@ enum Keychain {
             query[kSecUseAuthenticationContext as String] = context
         }
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return "" }
+        let readStatus = SecItemCopyMatching(query as CFDictionary, &item)
+        guard readStatus == errSecSuccess, let data = item as? Data else {
+            if readStatus != errSecItemNotFound {
+                AppLog.shared.error("Keychain read failed account=\(account) status=\(readStatus)")
+            }
+            return ""
+        }
         let value = String(data: data, encoding: .utf8) ?? ""
         cache.set(account, value)
         return value
     }
     static func save(_ key: String, account: String) -> Bool {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
-        if key.isEmpty { let status = SecItemDelete(query as CFDictionary); if status == errSecSuccess || status == errSecItemNotFound { cache.set(account, ""); return true }; return false }
+        if key.isEmpty {
+            let status = SecItemDelete(query as CFDictionary)
+            if status == errSecSuccess || status == errSecItemNotFound {
+                cache.set(account, "")
+                return true
+            }
+            AppLog.shared.error("Keychain delete failed account=\(account) status=\(status)")
+            return false
+        }
         let data = Data(key.utf8)
         let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecSuccess { cache.set(account, key); return true }
-        guard status == errSecItemNotFound else { return false }
+        guard status == errSecItemNotFound else {
+            AppLog.shared.error("Keychain update failed account=\(account) status=\(status)")
+            return false
+        }
         var add = query
         add[kSecValueData as String] = data
         add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         let added = SecItemAdd(add as CFDictionary, nil) == errSecSuccess
-        if added { cache.set(account, key) }
+        if added {
+            cache.set(account, key)
+        } else {
+            AppLog.shared.error("Keychain add failed account=\(account)")
+        }
         return added
     }
 }

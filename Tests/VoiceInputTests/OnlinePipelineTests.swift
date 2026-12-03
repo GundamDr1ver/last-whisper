@@ -223,13 +223,37 @@ final class OnlinePipelineTests: XCTestCase {
         XCTAssertFalse(draft.dirty)
         draft.selection.selectASR(.qwen)
         draft.editKey("qwen-key", account: ASRProvider.qwen.keyAccount)
-        try await Task.sleep(for: .milliseconds(850))
         XCTAssertTrue(draft.dirty)
-        draft.save(defaults: defaults)
+        XCTAssertEqual(keys.read(ASRProvider.qwen.keyAccount), "")
+        await draft.save(defaults: defaults)
         XCTAssertFalse(draft.dirty)
         let reloaded = OnlineSettings.load(defaults)
         XCTAssertEqual(reloaded.asrProvider, .qwen)
         XCTAssertEqual(keys.read(ASRProvider.qwen.keyAccount), "qwen-key")
         XCTAssertFalse(String(decoding: defaults.data(forKey: "onlineASRProvider") ?? Data(), as: UTF8.self).contains("qwen-key"))
+
+        await draft.clearSavedKey()
+        XCTAssertEqual(keys.read(ASRProvider.qwen.keyAccount), "")
+        XCTAssertFalse(draft.hasSavedKey)
+        XCTAssertEqual(draft.keys[ASRProvider.qwen.keyAccount], "")
+    }
+
+    @MainActor
+    func testASRKeyChangesMakeSaveButtonDirtyWithoutAutoWriting() async throws {
+        let name = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let keys = TestKeys()
+        let account = ASRProvider.mimo.keyAccount
+        let draft = SettingsDraft(writeKey: { keys.write($0, account: $1) })
+        await draft.loadKeys(readKey: { keys.read($0) })
+        draft.load(defaults: defaults)
+        XCTAssertFalse(draft.dirty)
+        draft.editKey("new-mimo-key", account: account)
+        XCTAssertTrue(draft.dirty)
+        XCTAssertEqual(keys.read(account), "")
+        await draft.save(defaults: defaults)
+        XCTAssertEqual(keys.read(account), "new-mimo-key")
+        XCTAssertFalse(draft.dirty)
     }
 }

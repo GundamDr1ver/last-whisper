@@ -8,7 +8,7 @@ import Combine
 struct VoiceInputApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     var body: some Scene {
-        Settings { SettingsView(model: delegate.model).frame(width: 560, height: 420).padding(24) }.defaultLaunchBehavior(.suppressed)
+        Settings { SettingsView(model: delegate.model).frame(width: 560, height: 460).padding(24) }.defaultLaunchBehavior(.suppressed)
         MenuBarExtra {
             StatusMenu(model: delegate.model)
         } label: {
@@ -54,6 +54,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var dismissTask: Task<Void, Never>?
     private var workspaceObservers: [NSObjectProtocol] = []
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppLog.shared.info(
+            "Launch version=\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown") log=\(AppLog.shared.fileURL.path)"
+        )
         if ProcessInfo.processInfo.arguments.contains("--ui-smoke") {
             renderSettingsPreview()
             NSApp.terminate(nil)
@@ -121,8 +124,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func renderSettingsPreview() {
         let directory = ProcessInfo.processInfo.environment["VOICEINPUT_UI_REPORT"] ?? "/private/tmp"
         let draft = SettingsDraft()
-        let view = NSHostingView(rootView: SettingsView(model: model, draft: draft, preview: true).frame(width: 560, height: 420).padding(24).background(Color(nsColor: .windowBackgroundColor)))
-        let settingsWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 608, height: 468), styleMask: [.titled], backing: .buffered, defer: false)
+        let view = NSHostingView(rootView: SettingsView(model: model, draft: draft, preview: true).frame(width: 560, height: 460).padding(24).background(Color(nsColor: .windowBackgroundColor)))
+        let settingsWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 608, height: 508), styleMask: [.titled], backing: .buffered, defer: false)
         settingsWindow.contentView = view
         settingsWindow.orderFront(nil)
         view.layoutSubtreeIfNeeded()
@@ -135,7 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         model.phase = .recording; model.audioLevel = 0.8
-        let indicator = NSHostingView(rootView: AudioActivityView(model: model))
+        let indicator = AudioActivityView(model: model)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: AudioActivityView.size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.isOpaque = false; window.backgroundColor = .clear
         window.contentView = indicator; window.orderFront(nil)
@@ -172,7 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.hasShadow = false
             window.isMovableByWindowBackground = false
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: AudioActivityView(model: model))
+            window.contentView = AudioActivityView(model: model)
             window.delegate = self
             panel = window
             let saved = UserDefaults.standard.string(forKey: "subtitleFrame").map(NSRectFromString)
@@ -261,6 +264,7 @@ final class DictationModel: ObservableObject {
     private var operationTask: Task<Void, Never>?
     private var holdTask: Task<Void, Never>?
     private var engineObserver: NSObjectProtocol?
+    private var tapInstalled = false
     private var hotKey = DictationHotKey()
     private(set) var wasCancelled = false
     private var settings = OnlineSettings()
@@ -272,6 +276,13 @@ final class DictationModel: ObservableObject {
         else if phase == .idle { perform(.start) }
     }
     func hotKeyPressed() {
+        AppLog.shared.info("F13 pressed phase=\(phase)")
+        if phase == .preparing || phase == .processing {
+            AppLog.shared.info("F13 pressed during \(phase); cancelling active operation")
+            hotKey.reset()
+            cancelRecording()
+            return
+        }
         guard hotKey.pressedAt == nil else { return }
         perform(hotKey.press(idle: phase == .idle, recording: recording, now: ProcessInfo.processInfo.systemUptime))
         holdTask = Task { @MainActor [weak self] in
@@ -281,6 +292,7 @@ final class DictationModel: ObservableObject {
         }
     }
     func hotKeyReleased() {
+        AppLog.shared.info("F13 released phase=\(phase)")
         holdTask?.cancel(); holdTask = nil
         perform(hotKey.release(now: ProcessInfo.processInfo.systemUptime))
     }
@@ -294,6 +306,7 @@ final class DictationModel: ObservableObject {
     }
     func cancelRecording() {
         guard phase != .idle else { return }
+        AppLog.shared.info("Cancel requested phase=\(phase)")
         text = ""; timingSummary = ""; wasCancelled = true
         failRecording(CancellationError(), preserve: false)
         needsAttention = false; message = "已取消，本次录音已丢弃。"
@@ -304,6 +317,7 @@ final class DictationModel: ObservableObject {
         needsAttention = false; text = ""; timingSummary = ""
         resetAudioPlayers()
         message = "正在准备麦克风…"; phase = .preparing
+        AppLog.shared.info("Start requested")
         let requestedAt = ProcessInfo.processInfo.systemUptime
         let id = UUID(); session = id; settings = .load()
         let microphone: Bool
@@ -314,6 +328,7 @@ final class DictationModel: ObservableObject {
         }
         guard session == id, phase == .preparing, !Task.isCancelled else { return }
         guard microphone else { message = "请允许麦克风权限。"; needsAttention = true; phase = .idle; return }
+        AppLog.shared.info("Microphone permission granted")
         do {
             guard AXIsProcessTrusted() else { throw Failure("请先授予辅助功能权限。") }
             guard !IsSecureEventInputEnabled(), let front = NSWorkspace.shared.frontmostApplication,
@@ -330,6 +345,9 @@ final class DictationModel: ObservableObject {
                 }
             }
             let input = engine.inputNode; let format = input.outputFormat(forBus: 0)
+            AppLog.shared.info(
+                "Audio format sampleRate=\(format.sampleRate) channels=\(format.channelCount) commonFormat=\(format.commonFormat.rawValue)"
+            )
             guard format.sampleRate > 0, format.channelCount > 0 else { throw Failure("没有可用的麦克风。") }
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("VoiceInput-" + id.uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -347,14 +365,12 @@ final class DictationModel: ObservableObject {
             input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
                 capture.append(buffer)
                 if let seconds = timing.receiveFirstBuffer() {
+                    Task.detached {
+                        AppLog.shared.info(String(format: "First audio buffer %.0f ms", seconds * 1000))
+                    }
                     Task { @MainActor [weak self] in
                         guard let self, self.session == id, self.phase == .recording else { return }
                         self.timingSummary = String(format: "开录 %.0f 毫秒", seconds * 1000)
-                        if self.stopCue?.isPlaying == true { self.stopCue?.stop() }; self.startCue?.volume = RecordingCue.playbackVolume; self.startCue?.play()
-                        // Keep the system cue out of the recording; speech begins after the ready tone.
-                        try? await Task.sleep(for: .seconds((self.startCue?.duration ?? 0) + 0.03))
-                        guard self.session == id, self.phase == .recording else { return }
-                        capture.begin()
                     }
                 }
                 if let samples = buffer.floatChannelData?[0] {
@@ -365,25 +381,44 @@ final class DictationModel: ObservableObject {
                     Task { @MainActor [weak self] in if self?.session == id { self?.audioLevel = level } }
                 }
             }
+            tapInstalled = true
             self.engine = engine; engine.prepare(); try engine.start()
             phase = .recording; message = "正在录音 · 再按 F13 停止并输入"
-        } catch { failRecording(error) }
+            AppLog.shared.info("Audio engine started")
+            if stopCue?.isPlaying == true { stopCue?.stop() }
+            startCue?.volume = RecordingCue.playbackVolume
+            if startCue?.play() != true { AppLog.shared.error("Start cue failed to play") }
+            let cueDuration = startCue?.duration ?? 0
+            AppLog.shared.info("Start cue played duration=\(cueDuration)")
+            Task { @MainActor [weak self, weak capture] in
+                try? await Task.sleep(for: .seconds(cueDuration + 0.03))
+                guard let self, let capture, self.session == id, self.phase == .recording else { return }
+                capture.begin()
+                AppLog.shared.info("Recording capture enabled")
+            }
+        } catch {
+            AppLog.shared.error("Start failed: \(error.localizedDescription)")
+            failRecording(error)
+        }
     }
     func stop() async {
         guard phase == .recording, let capture else { return }
         phase = .processing
-        engine?.stop(); engine?.inputNode.removeTap(onBus: 0); engine = nil
+        AppLog.shared.info("Stop requested")
+        stopEngine()
         capture.finish()
         if startCue?.isPlaying == true { startCue?.stop() }; stopCue?.volume = RecordingCue.playbackVolume; stopCue?.play(); audioLevel = 0
         let id = session; let started = Date(); let choice = settings
         let timeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(180)) } catch { return }
             guard let self, self.session == id, self.phase == .processing else { return }
+            AppLog.shared.error("Recognition timeout")
             self.failRecording(Failure("识别超时，请检查模型或网络后重试。"))
         }
         defer {
             timeout.cancel()
             if session == id { recognitionTask = nil; operationTask = nil; cleanup(); delivery.end(); phase = .idle }
+            AppLog.shared.info("Processing finished phase=\(phase)")
         }
         do {
             try delivery.capture()
@@ -417,9 +452,11 @@ final class DictationModel: ObservableObject {
             guard session == id else { return }
             timingSummary += String(format: " · 处理 %.2f 秒", Date().timeIntervalSince(started))
             message = "已输入"
+            AppLog.shared.info("Recognition delivered")
         } catch {
             guard session == id else { return }
             recognitionTask?.cancel(); needsAttention = true; message = error.localizedDescription
+            AppLog.shared.error("Recognition failed: \(error.localizedDescription)")
             preserveResult()
         }
     }
@@ -434,6 +471,19 @@ final class DictationModel: ObservableObject {
         capture?.finish()
         if let url = capture?.url { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         capture = nil
+    }
+    private func stopEngine() {
+        guard let engine else {
+            tapInstalled = false
+            return
+        }
+        AppLog.shared.info("Stopping audio engine tapInstalled=\(tapInstalled)")
+        engine.stop()
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        self.engine = nil
     }
     func prepareForSleep() {
         holdTask?.cancel()
@@ -470,14 +520,27 @@ final class DictationModel: ObservableObject {
         stopCue = RecordingCue.stop.sound
     }
     private func failRecording(_ error: Error, preserve: Bool = true) {
+        if error is CancellationError {
+            AppLog.shared.info("Reset recording phase=\(phase): cancelled")
+        } else {
+            AppLog.shared.error("Reset recording phase=\(phase): \(error.localizedDescription)")
+        }
         holdTask?.cancel(); holdTask = nil; hotKey.suppressRelease()
         operationTask?.cancel(); operationTask = nil
         session = UUID(); recognitionTask?.cancel(); recognitionTask = nil
-        if let engine { engine.stop(); engine.inputNode.removeTap(onBus: 0) }; engine = nil
+        stopEngine()
         startCue?.stop(); stopCue?.stop(); cleanup(); audioLevel = 0; needsAttention = true; message = error.localizedDescription
         delivery.end(); phase = .idle; if preserve { preserveResult() }
     }
-    func shutdown() { failRecording(CancellationError(), preserve: false) }
+    func shutdown() {
+        guard phase != .idle else {
+            stopEngine()
+            cleanup()
+            delivery.end()
+            return
+        }
+        failRecording(CancellationError(), preserve: false)
+    }
     func requestAccessibility() { _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) }
 }
 
@@ -505,32 +568,89 @@ final class SubtitlePanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-struct AudioActivityView: View {
+@MainActor
+final class AudioActivityView: NSView {
     static let size = NSSize(width: 104, height: 38)
-    @ObservedObject var model: DictationModel
-    var body: some View {
-        Button { model.cancelRecording() } label: {
-            TimelineView(.animation(minimumInterval: 1.0 / 24, paused: model.phase == .idle)) { context in
-                HStack(spacing: 10) {
-                    Image(systemName: "stop.circle").font(.system(size: 19, weight: .medium))
-                        .foregroundStyle(.white)
-                    HStack(spacing: 4) {
-                        ForEach(0..<7) { index in
-                            let pulse = (sin(context.date.timeIntervalSinceReferenceDate * 7 + Double(index)) + 1) / 2
-                            Capsule().fill(model.recording ? Color.white : .orange)
-                                .frame(width: 4, height: 4 + 21 * max(0.15, model.audioLevel) * pulse)
-                        }
-                    }
-                }
-                .frame(width: Self.size.width, height: Self.size.height)
-                .background(.black.opacity(0.5), in: Capsule())
-                .contentShape(Capsule())
+    private let model: DictationModel
+    private var timer: Timer?
+    private var phaseObservation: AnyCancellable?
+
+    init(model: DictationModel) {
+        self.model = model
+        super.init(frame: NSRect(origin: .zero, size: Self.size))
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("取消本次录音")
+        toolTip = "取消本次录音，也可长按 F13"
+        phaseObservation = model.$phase.receive(on: RunLoop.main).sink { [weak self] _ in
+            self?.updateAnimation()
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        self.model = DictationModel()
+        super.init(coder: coder)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateAnimation()
+    }
+
+    private func updateAnimation() {
+        timer?.invalidate()
+        timer = nil
+        guard window != nil, model.phase != .idle else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 24.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.model.phase != .idle else { return }
+                self.needsDisplay = true
             }
         }
-        .buttonStyle(.plain)
-        .disabled(model.phase == .idle)
-        .help("取消本次录音，也可长按 F13")
-        .accessibilityLabel("取消本次录音")
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        cancelFromOverlay()
+    }
+
+    func cancelFromOverlay() {
+        AppLog.shared.info("Overlay cancel clicked phase=\(model.phase)")
+        model.cancelRecording()
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.black.withAlphaComponent(0.5).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+
+        let centerY = bounds.midY
+        NSColor.white.setStroke()
+        let circle = NSBezierPath(ovalIn: NSRect(x: 10, y: centerY - 9.5, width: 19, height: 19))
+        circle.lineWidth = 1.8
+        circle.stroke()
+
+        NSColor.white.setFill()
+        NSBezierPath(
+            roundedRect: NSRect(x: 16, y: centerY - 3.5, width: 7, height: 7),
+            xRadius: 1.2,
+            yRadius: 1.2
+        ).fill()
+
+        let waveColor = model.recording ? NSColor.white : NSColor.systemOrange
+        waveColor.setFill()
+        for index in 0..<7 {
+            let pulse = (sin(Date.timeIntervalSinceReferenceDate * 7 + Double(index)) + 1) / 2
+            let height = 4 + 21 * max(0.15, model.audioLevel) * pulse
+            let bar = NSRect(x: 37 + CGFloat(index) * 8, y: centerY - height / 2, width: 4, height: height)
+            NSBezierPath(roundedRect: bar, xRadius: 2, yRadius: 2).fill()
+        }
     }
 }
 

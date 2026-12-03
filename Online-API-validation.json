@@ -1,7 +1,7 @@
 {
-  "version": "0.4.2",
+  "version": "0.4.3",
   "automatedTests": {
-    "passed": 37,
+    "passed": 40,
     "failed": 0
   },
   "verified": [
@@ -20,14 +20,18 @@
     "Sleep and wake reset stuck F13 state, audio players, and active recording",
     "Audio-device changes abort recording safely",
     "Three-minute recording cap prevents runaway memory and upload size",
+    "Manual keychain save and explicit key deletion",
+    "Pure AppKit overlay cancel path avoids the observed SwiftUI crash",
+    "Three 0.4.2 crash reports traced to SwiftUI Button gesture execution",
+    "Diagnostic logging writes outside the app bundle",
     "No online polishing request or UI",
     "No local ASR, Whisper, audio.cpp, Silero or CoreML assets in the package",
     "Bundled number normalization smoke test",
     "ZIP extraction and strict code-signature verification"
   ],
-  "startupSmokeSeconds": 0.94,
-  "packageSizeBytes": 985739,
-  "packageSHA256": "c9d9b6d002d3d1d132974cdace6449e5f1f5b3a4d4972d0d5d7b7f8f14abb012",
+  "startupSmokeSeconds": 0.57,
+  "packageSizeBytes": 992877,
+  "packageSHA256": "27da8f039a51c57b0d1f85dc13564b8f0cd6e9e9d8705e3005ec18f121e3a0c2",
   "notChecked": [
     "Live microphone capture",
     "Automatic insertion into a running target application"

@@ -113,4 +113,26 @@ final class CancellationTests: XCTestCase {
         XCTAssertFalse(model.needsAttention)
         XCTAssertTrue(model.message.contains("按 F13"))
     }
+    @MainActor func testSecondPressCancelsPreparingAndProcessing() {
+        for phase in [DictationModel.Phase.preparing, .processing] {
+            let model = DictationModel()
+            model.phase = phase
+            model.text = "discard"
+            model.hotKeyPressed()
+            XCTAssertEqual(model.phase, .idle)
+            XCTAssertEqual(model.text, "")
+            XCTAssertTrue(model.message.contains("已取消"))
+            model.hotKeyReleased()
+        }
+    }
+    @MainActor func testAppKitOverlayCancelsWithoutSwiftUIButtonPath() {
+        let model = DictationModel()
+        model.phase = .recording
+        model.text = "discard"
+        let overlay = AudioActivityView(model: model)
+        overlay.cancelFromOverlay()
+        XCTAssertEqual(model.phase, .idle)
+        XCTAssertEqual(model.text, "")
+        XCTAssertTrue(model.message.contains("已取消"))
+    }
 }
