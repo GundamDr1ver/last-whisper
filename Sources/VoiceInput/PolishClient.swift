@@ -38,7 +38,7 @@ enum PolishClient {
                 ]
             ]
             mergeExtra(&body, extra)
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
 
         case .anthropic:
             request.setValue(key, forHTTPHeaderField: "x-api-key")
@@ -54,7 +54,7 @@ enum PolishClient {
             ]
             mergeExtra(&body, extra)
             body["stream"] = false
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
 
         case .gemini:
             request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
@@ -65,7 +65,7 @@ enum PolishClient {
                 ]
             ]
             mergeExtra(&body, extra)
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
         }
         return request
     }
@@ -75,7 +75,7 @@ enum PolishClient {
         settings: AppSettings,
         key: String,
         context: PolishPrompt.Context = .init(),
-        session: URLSession = .shared
+        session: URLSession = CloudRecognition.sharedSession
     ) async throws -> String {
         try Task.checkCancellation()
         let request = try makeRequest(text: text, settings: settings, key: key, context: context)

@@ -32,7 +32,7 @@ enum WhisperRecognition {
         while process.isRunning {
             try Task.checkCancellation()
             guard Date() < deadline else { throw Failure("Whisper 识别超时，请缩短录音后重试。") }
-            Thread.sleep(forTimeInterval: 0.02)
+            Thread.sleep(forTimeInterval: 0.005)
         }
         guard process.terminationStatus == 0 else {
             let detail = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
