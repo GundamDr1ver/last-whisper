@@ -161,6 +161,7 @@ final class SettingsDraft: ObservableObject {
         }
 
         selection.save(defaults)
+        CloudRecognition.prewarmEndpoints(for: snapshot, force: true)
         if snapshot.recognitionMode == .online {
             keys[asrAccount] = asrKey
             savedKeys[asrAccount] = asrKey

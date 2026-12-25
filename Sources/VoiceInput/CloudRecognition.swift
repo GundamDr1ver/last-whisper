@@ -1,7 +1,28 @@
 import Foundation
 
 enum CloudRecognition {
+    static var sharedSession: URLSession { PersistentHTTPTransport.shared.session }
+
+    /// Proactively warms DNS + TCP + TLS + HTTP/2 connections for configured online ASR & Polish origins.
+    static func prewarmEndpoints(
+        for settings: AppSettings,
+        includeASR: Bool = true,
+        includePolish: Bool = true,
+        force: Bool = false
+    ) {
+        if includeASR, settings.recognitionMode == .online, let url = try? settings.validatedASRURL() {
+            PersistentHTTPTransport.shared.prewarm(url: url, force: force)
+        }
+        if includePolish, settings.polishEnabled, let url = try? settings.validatedPolishURL() {
+            PersistentHTTPTransport.shared.prewarm(url: url, force: force)
+        }
+    }
+
     static func request(samples: [Float], settings: OnlineSettings, key: String) throws -> URLRequest {
+        try request(wave: PCM16.wave(samples), settings: settings, key: key)
+    }
+
+    static func request(wave: Data, settings: OnlineSettings, key: String) throws -> URLRequest {
         guard !key.isEmpty, !key.contains("\n"), !key.contains("\r") else {
             throw Failure("请填写所选的 ASR API 密钥。")
         }
@@ -10,11 +31,11 @@ enum CloudRecognition {
         request.httpMethod = "POST"
         request.timeoutInterval = 120
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-        let wave = PCM16.wave(samples)
         if url.path.hasSuffix("/audio/transcriptions") {
             let boundary = UUID().uuidString
             request.setValue("multipart/form-data; boundary=" + boundary, forHTTPHeaderField: "Content-Type")
-            var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n\(settings.asrModel)\r\n--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\nContent-Type: audio/wav\r\n\r\n".utf8)
+            var body = Data(capacity: wave.count + 512)
+            body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n\(settings.asrModel)\r\n--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\nContent-Type: audio/wav\r\n\r\n".utf8))
             body.append(wave)
             body.append(Data("\r\n--\(boundary)--\r\n".utf8))
             request.httpBody = body
@@ -36,7 +57,7 @@ enum CloudRecognition {
             } else if settings.asrProviderID == ASRProvider.qwen.id {
                 body["asr_options"] = ["enable_itn": true]
             }
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
         }
         return request
     }
@@ -45,9 +66,18 @@ enum CloudRecognition {
         _ samples: [Float],
         settings: OnlineSettings,
         key: String,
-        session: URLSession = .shared
+        session: URLSession = CloudRecognition.sharedSession
     ) async throws -> String {
-        let request = try request(samples: samples, settings: settings, key: key)
+        try await transcribe(wave: PCM16.wave(samples), settings: settings, key: key, session: session)
+    }
+
+    static func transcribe(
+        wave: Data,
+        settings: OnlineSettings,
+        key: String,
+        session: URLSession = CloudRecognition.sharedSession
+    ) async throws -> String {
+        let request = try request(wave: wave, settings: settings, key: key)
         guard request.url?.path.hasSuffix("/audio/transcriptions") != true else {
             let data = try await checked(request, session: session)
             if let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -66,8 +96,13 @@ enum CloudRecognition {
         )
     }
 
-    static func checked(_ request: URLRequest, session: URLSession = .shared) async throws -> Data {
-        let (data, response) = try await session.data(for: request)
+    static func checked(_ request: URLRequest, session: URLSession = CloudRecognition.sharedSession) async throws -> Data {
+        let (data, response): (Data, URLResponse)
+        if session === PersistentHTTPTransport.shared.session {
+            (data, response) = try await PersistentHTTPTransport.shared.data(for: request)
+        } else {
+            (data, response) = try await session.data(for: request)
+        }
         try validate(response)
         return data
     }
