@@ -15,6 +15,12 @@ final class DictationDelivery {
     private let eventTag: Int64 = 0x564F494345
     private var clipboardRestore: Task<Void, Never>?
     private var pendingClipboard: (snapshot: ClipboardSnapshot, change: Int)?
+    private(set) var appName = ""
+    private(set) var windowTitle = ""
+
+    var polishingContext: PolishPrompt.Context {
+        PolishPrompt.makeContext(appName: appName, windowTitle: windowTitle)
+    }
 
     func capture() throws {
         end()
@@ -22,9 +28,11 @@ final class DictationDelivery {
         guard !IsSecureEventInputEnabled(), let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { throw Failure("请先点击目标文字框，再按 F13。") }
         target = app
+        appName = app.localizedName ?? app.bundleIdentifier ?? ""
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.2)
         AXUIElementSetAttributeValue(application, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        windowTitle = focusedWindowTitle(application)
         focus = focused(application)
         if let focus {
             guard attribute(focus, kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole else { throw Failure("无法向密码框输入。") }
@@ -93,6 +101,7 @@ final class DictationDelivery {
         monitors.removeAll()
         if let activation { NSWorkspace.shared.notificationCenter.removeObserver(activation) }
         activation = nil; target = nil; focus = nil; selection = nil; value = nil
+        appName = ""; windowTitle = ""
     }
     private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         var result: CFTypeRef?
@@ -103,6 +112,11 @@ final class DictationDelivery {
         guard let result = attribute(application, kAXFocusedUIElementAttribute),
               CFGetTypeID(result) == AXUIElementGetTypeID() else { return nil }
         return (result as! AXUIElement)
+    }
+    private func focusedWindowTitle(_ application: AXUIElement) -> String {
+        guard let result = attribute(application, kAXFocusedWindowAttribute),
+              CFGetTypeID(result) == AXUIElementGetTypeID() else { return "" }
+        return attribute(result as! AXUIElement, kAXTitleAttribute) as? String ?? ""
     }
     private func selected(_ element: AXUIElement) -> NSRange? {
         guard let value = attribute(element, kAXSelectedTextRangeAttribute),

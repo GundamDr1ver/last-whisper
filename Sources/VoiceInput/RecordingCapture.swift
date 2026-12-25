@@ -74,13 +74,16 @@ enum RecordingRecognition {
     static func transcribe(
         _ samples: [Float],
         settings: OnlineSettings,
-        key: String,
+        key: String = "",
         session: URLSession = .shared
     ) async throws -> String {
         let decision = await SpeechGate.shared.analyze(samples)
         guard let first = decision.ranges.first, let last = decision.ranges.last else { return "" }
         let speech = Array(samples[first.lowerBound..<last.upperBound])
         try Task.checkCancellation()
+        if settings.recognitionMode == .local {
+            return try await LocalRecognition.shared.transcribe(speech, choice: settings.localModel)
+        }
         return try await CloudRecognition.transcribe(speech, settings: settings, key: key, session: session)
     }
 }

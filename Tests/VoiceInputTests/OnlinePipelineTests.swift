@@ -70,6 +70,10 @@ final class OnlinePipelineTests: XCTestCase {
         XCTAssertEqual(settings.asrProvider, .mimo)
         XCTAssertEqual(settings.asrEndpoint, ASRProvider.mimo.endpoint)
         XCTAssertEqual(settings.asrModel, ASRProvider.mimo.model)
+        XCTAssertEqual(settings.recognitionMode, .online)
+        XCTAssertEqual(settings.localModel, .qwen)
+        XCTAssertEqual(settings.polishModel, "mimo-v2.6-flash")
+        XCTAssertEqual(settings.polishAPIFormat, .openaiChat)
     }
 
     func testLegacyLocalSettingsCannotSelectLocalASR() throws {
@@ -78,7 +82,9 @@ final class OnlinePipelineTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: name) }
         defaults.set("whisper", forKey: "localModel")
         defaults.set("local", forKey: "recognitionModeV2")
-        XCTAssertEqual(OnlineSettings.load(defaults).asrProviderID, "mimo")
+        let settings = OnlineSettings.load(defaults)
+        XCTAssertEqual(settings.asrProviderID, "mimo")
+        XCTAssertEqual(settings.recognitionMode, .online)
     }
 
     func testASRRequestUsesMiMoChatAudioAndStreaming() throws {

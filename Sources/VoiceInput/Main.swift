@@ -8,7 +8,7 @@ import Combine
 struct VoiceInputApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     var body: some Scene {
-        Settings { SettingsView(model: delegate.model).frame(width: 560, height: 460).padding(24) }.defaultLaunchBehavior(.suppressed)
+        Settings { SettingsView(model: delegate.model).frame(width: 620, height: 760).padding(24) }.defaultLaunchBehavior(.suppressed)
     }
 }
 
@@ -59,10 +59,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         subdirectory: "Resources"
                     ) else { throw Failure("测试音频缺失。") }
                     let settings = OnlineSettings.load()
-                    let text = try await CloudRecognition.transcribe(
+                    let key = settings.recognitionMode == .online ? Keychain.read(account: settings.asrKeyAccount) : ""
+                    let text = try await RecordingRecognition.transcribe(
                         AudioSamples.load(file),
                         settings: settings,
-                        key: Keychain.read(account: settings.asrKeyAccount)
+                        key: key
                     )
                     report = ["success": true, "text": text]
                 } catch {
@@ -72,6 +73,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
                     try? data.write(to: URL(fileURLWithPath: path))
                 }
+                NSApp.terminate(nil)
+            }
+            return
+        }
+        if ProcessInfo.processInfo.arguments.contains("--local-smoke") {
+            Task { @MainActor in
+                await model.runLocalRecognitionSmoke()
                 NSApp.terminate(nil)
             }
             return
@@ -175,11 +183,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         let content = SettingsView(model: model)
-            .frame(width: 560, height: 460)
+            .frame(width: 620, height: 760)
             .padding(24)
             .background(Color(nsColor: .windowBackgroundColor))
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 608, height: 508),
+            contentRect: NSRect(x: 0, y: 0, width: 668, height: 808),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -200,18 +208,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func quitApplication() { NSApp.terminate(nil) }
     private func renderSettingsPreview() {
         let directory = ProcessInfo.processInfo.environment["VOICEINPUT_UI_REPORT"] ?? "/private/tmp"
-        let draft = SettingsDraft()
-        let view = NSHostingView(rootView: SettingsView(model: model, draft: draft, preview: true).frame(width: 560, height: 460).padding(24).background(Color(nsColor: .windowBackgroundColor)))
-        let settingsWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 608, height: 508), styleMask: [.titled], backing: .buffered, defer: false)
-        settingsWindow.contentView = view
-        settingsWindow.orderFront(nil)
-        view.layoutSubtreeIfNeeded()
-        settingsWindow.displayIfNeeded()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-        if let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
-            view.cacheDisplay(in: view.bounds, to: bitmap)
-            if let data = bitmap.representation(using: .png, properties: [:]) {
-                try? data.write(to: URL(fileURLWithPath: directory).appendingPathComponent("settings-online.png"))
+        for mode in RecognitionMode.allCases {
+            let draft = SettingsDraft()
+            draft.selection.recognitionMode = mode
+            let view = NSHostingView(rootView: SettingsView(model: model, draft: draft, preview: true).frame(width: 620, height: 760).padding(24).background(Color(nsColor: .windowBackgroundColor)))
+            let settingsWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 668, height: 808), styleMask: [.titled], backing: .buffered, defer: false)
+            settingsWindow.contentView = view
+            settingsWindow.orderFront(nil)
+            view.layoutSubtreeIfNeeded()
+            settingsWindow.displayIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            if let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                view.cacheDisplay(in: view.bounds, to: bitmap)
+                if let data = bitmap.representation(using: .png, properties: [:]) {
+                    let suffix = mode == .online ? "settings-online.png" : "settings-local.png"
+                    try? data.write(to: URL(fileURLWithPath: directory).appendingPathComponent(suffix))
+                }
             }
         }
         model.phase = .recording; model.audioLevel = 0.8
@@ -418,6 +430,14 @@ final class DictationModel: ObservableObject {
             guard AXIsProcessTrusted() else { throw Failure("请先授予辅助功能权限。") }
             guard !IsSecureEventInputEnabled(), let front = NSWorkspace.shared.frontmostApplication,
                   front.processIdentifier != ProcessInfo.processInfo.processIdentifier else { throw Failure("请先点击目标文字框，再按 F13。") }
+            if settings.recognitionMode == .local {
+                if ModelDownloads.shared.removing.contains(settings.localModel) {
+                    throw Failure("模型正在删除，请稍后重试。")
+                }
+                guard settings.localModel.installed else {
+                    throw Failure("请先在设置中下载 \(settings.localModel.title)。")
+                }
+            }
             let prepared = try await AudioEnginePreparer.prepare()
             guard session == id, phase == .preparing, !Task.isCancelled else { return }
             let engine = prepared.engine
@@ -516,42 +536,71 @@ final class DictationModel: ObservableObject {
         }
         do {
             try delivery.capture()
+            let polishContext = delivery.polishingContext
             message = "正在识别…"
             let task = Task.detached {
                 let samples = try AudioSamples.load(capture.url)
-                let key = Keychain.read(account: choice.asrKeyAccount)
+                let key = choice.recognitionMode == .online ? Keychain.read(account: choice.asrKeyAccount) : ""
                 return try await RecordingRecognition.transcribe(samples, settings: choice, key: key)
             }
             recognitionTask = task
             let raw = try await task.value
             guard session == id else { return }
-            let asrText: String
-            do { asrText = try await NumberNormalization.shared.normalize(raw).trimmingCharacters(in: .whitespacesAndNewlines) }
-            catch is CancellationError { return }
-            catch { asrText = raw.trimmingCharacters(in: .whitespacesAndNewlines) }
-            guard session == id else { return }
-            guard !asrText.isEmpty else {
+            let rawText = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawText.isEmpty else {
                 needsAttention = true
                 message = "未检测到有效语音，未输入文字。"
                 return
             }
-            text = asrText
-            guard session == id else { return }
-            guard !text.isEmpty else {
+
+            let finalText: String
+            var warning: String?
+            if choice.polishEnabled {
+                message = "正在润色…"
+                do {
+                    finalText = try await PolishClient.polish(
+                        rawText,
+                        settings: choice,
+                        key: Keychain.read(account: AppSettings.polishKeyAccount),
+                        context: polishContext
+                    )
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard session == id else { return }
+                    AppLog.shared.error("Polish failed: \(error.localizedDescription)")
+                    warning = "润色失败，已使用识别结果：" + error.localizedDescription
+                    finalText = await normalizedASRText(rawText)
+                    guard session == id else { return }
+                }
+            } else {
+                finalText = await normalizedASRText(rawText)
+                guard session == id else { return }
+            }
+            guard !finalText.isEmpty else {
                 needsAttention = true
                 message = "未检测到有效语音，未输入文字。"
                 return
             }
+            text = finalText
+            guard session == id else { return }
             try await delivery.deliver(text)
             guard session == id else { return }
             timingSummary += String(format: " · 处理 %.2f 秒", Date().timeIntervalSince(started))
-            message = "已输入"
+            message = warning ?? "已输入"
             AppLog.shared.info("Recognition delivered")
         } catch {
             guard session == id else { return }
             recognitionTask?.cancel(); needsAttention = true; message = error.localizedDescription
             AppLog.shared.error("Recognition failed: \(error.localizedDescription)")
             preserveResult()
+        }
+    }
+    private func normalizedASRText(_ raw: String) async -> String {
+        do {
+            return try await NumberNormalization.shared.normalize(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
     private func preserveResult() {
@@ -636,6 +685,48 @@ final class DictationModel: ObservableObject {
         failRecording(CancellationError(), preserve: false)
     }
     func requestAccessibility() { _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) }
+    func runLocalRecognitionSmoke() async {
+        var report: [String: Any] = [
+            "noAPIRequests": true,
+            "noMicrophone": true,
+            "noTextInjection": true
+        ]
+        do {
+            guard let file = Bundle.module.url(
+                forResource: "api-test",
+                withExtension: "wav",
+                subdirectory: "Resources"
+            ) else { throw Failure("测试音频缺失。") }
+            let samples = try AudioSamples.load(file)
+            var results: [[String: Any]] = []
+            for localModel in LocalModel.allCases where localModel.installed {
+                var settings = AppSettings()
+                settings.recognitionMode = .local
+                settings.localModel = localModel
+                let tick = Date()
+                let text = try await RecordingRecognition.transcribe(samples, settings: settings)
+                results.append([
+                    "model": localModel.title,
+                    "text": text,
+                    "seconds": Date().timeIntervalSince(tick)
+                ])
+            }
+            report["models"] = results
+            report["success"] = !results.isEmpty && results.allSatisfy {
+                !($0["text"] as? String ?? "").isEmpty
+            }
+        } catch {
+            report["success"] = false
+            report["error"] = error.localizedDescription
+        }
+        let url = URL(
+            fileURLWithPath: ProcessInfo.processInfo.environment["VOICEINPUT_SMOKE_REPORT"]
+                ?? "/private/tmp/speakeasy-recognition-smoke.json"
+        )
+        if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: url)
+        }
+    }
 }
 
 struct ClipboardSnapshot {

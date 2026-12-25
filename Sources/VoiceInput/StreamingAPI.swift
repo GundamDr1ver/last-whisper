@@ -4,7 +4,8 @@ enum StreamingAPI {
     static func chatText(
         request: URLRequest,
         session: URLSession,
-        totalTimeout: Duration
+        totalTimeout: Duration,
+        allowedFinishReasons: Set<String> = ["stop", "length"]
     ) async throws -> String {
         let connection = try SSEConnection(request: request, session: session)
         connection.start()
@@ -19,7 +20,7 @@ enum StreamingAPI {
             connection.cancel()
         }
 
-        var decoder = ChatStreamDecoder()
+        var decoder = ChatStreamDecoder(allowedFinishReasons: allowedFinishReasons)
         for try await data in connection.stream {
             for payload in parser.append(data) {
                 try decoder.consume(payload)
@@ -89,8 +90,13 @@ private struct SSEParser {
 }
 
 private struct ChatStreamDecoder {
+    let allowedFinishReasons: Set<String>
     var text = ""
     private var finishReason: String?
+
+    init(allowedFinishReasons: Set<String> = ["stop", "length"]) {
+        self.allowedFinishReasons = allowedFinishReasons
+    }
 
     mutating func consume(_ payload: String) throws {
         if payload == "[DONE]" { return }
@@ -112,7 +118,7 @@ private struct ChatStreamDecoder {
     }
 
     func validateCompletion() throws {
-        if let finishReason, !["stop", "length"].contains(finishReason) {
+        if let finishReason, !allowedFinishReasons.contains(finishReason) {
             throw Failure("API 未正常完成（\(finishReason)）。")
         }
     }
