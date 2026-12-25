@@ -6,8 +6,22 @@ let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingL
 
 // MARK: - CoreText Glyph Path Extraction
 
-func buildTextPath(text: String, fontSize: CGFloat, tracking: CGFloat) -> CGPath {
-    let font = NSFont.systemFont(ofSize: fontSize, weight: .bold)
+func buildTextPath(
+    text: String,
+    fontSize: CGFloat,
+    weight: NSFont.Weight = .bold,
+    variationWeight: CGFloat? = nil,
+    tracking: CGFloat
+) -> CGPath {
+    var font: NSFont = NSFont.systemFont(ofSize: fontSize, weight: weight)
+    if let wght = variationWeight {
+        // 'wght' OpenType variation axis tag = 0x77676874 (2003265652); Bold = 700, Heavy = 800.
+        let axisKey = NSNumber(value: 0x77676874)
+        let desc = CTFontDescriptorCreateWithAttributes([
+            kCTFontVariationAttribute: [axisKey: wght]
+        ] as CFDictionary)
+        font = CTFontCreateCopyWithAttributes(font as CTFont, fontSize, nil, desc) as NSFont
+    }
     let attrs: [NSAttributedString.Key: Any] = [
         .font: font,
         .kern: tracking
@@ -37,22 +51,37 @@ func buildTextPath(text: String, fontSize: CGFloat, tracking: CGFloat) -> CGPath
 
 /// Normalizes a CGPath (in CoreGraphics bottom-up coords) to fit centered inside `targetRect`
 /// in either CoreGraphics (bottom-up) or SVG (top-down) coordinate space.
-func fitPath(_ path: CGPath, into targetRect: CGRect, flipYForSVG: Bool) -> CGPath {
+/// When `preserveAspect` is false, stretches independently to fill `targetRect.width` and `targetRect.height`.
+func fitPath(
+    _ path: CGPath,
+    into targetRect: CGRect,
+    flipYForSVG: Bool,
+    preserveAspect: Bool = true
+) -> CGPath {
     let bounds = path.boundingBoxOfPath
     guard bounds.width > 0, bounds.height > 0 else { return path }
-    let scale = min(targetRect.width / bounds.width, targetRect.height / bounds.height)
-    let scaledW = bounds.width * scale
-    let scaledH = bounds.height * scale
-    let dx = targetRect.midX - scaledW / 2 - bounds.minX * scale
+    let scaleX: CGFloat
+    let scaleY: CGFloat
+    if preserveAspect {
+        let uniform = min(targetRect.width / bounds.width, targetRect.height / bounds.height)
+        scaleX = uniform
+        scaleY = uniform
+    } else {
+        scaleX = targetRect.width / bounds.width
+        scaleY = targetRect.height / bounds.height
+    }
+    let scaledW = bounds.width * scaleX
+    let scaledH = bounds.height * scaleY
+    let dx = targetRect.midX - scaledW / 2 - bounds.minX * scaleX
 
     var transform: CGAffineTransform
     if flipYForSVG {
         // Flip Y around targetRect.midY for SVG top-down coordinates.
-        let dy = targetRect.midY + scaledH / 2 + bounds.minY * scale
-        transform = CGAffineTransform(a: scale, b: 0, c: 0, d: -scale, tx: dx, ty: dy)
+        let dy = targetRect.midY + scaledH / 2 + bounds.minY * scaleY
+        transform = CGAffineTransform(a: scaleX, b: 0, c: 0, d: -scaleY, tx: dx, ty: dy)
     } else {
-        let dy = targetRect.midY - scaledH / 2 - bounds.minY * scale
-        transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: dx, ty: dy)
+        let dy = targetRect.midY - scaledH / 2 - bounds.minY * scaleY
+        transform = CGAffineTransform(a: scaleX, b: 0, c: 0, d: scaleY, tx: dx, ty: dy)
     }
     return path.copy(using: &transform) ?? path
 }
@@ -174,11 +203,16 @@ func makeRainbowGradient(colorSpace: CGColorSpace, alphaMultiplier: CGFloat = 1.
 
 // MARK: - 1. Generate MenuBarIcon.svg & Preview
 
-let rawSE = buildTextPath(text: "SE", fontSize: 100, tracking: -3.0)
+let rawSE = buildTextPath(text: "SE", fontSize: 100, weight: .bold, tracking: -3.0)
+// Subtly heavier continuous variable weight (wght=745 vs Bold=700) and upright taller box (76 x 58 vs old ~82 x 47)
+// so 20pt menu bar rendering is slightly bolder and vertically elongated without feeling chunky.
+let menuRawSE = buildTextPath(text: "SE", fontSize: 100, weight: .bold, variationWeight: 745, tracking: -2.2)
 
-// Square 100x100 viewBox with "SE" optically centered (cap height ~56% -> ~11.2pt at 20x20, matching macOS menu bar icons).
-let menuTextBox = CGRect(x: 9, y: 22, width: 82, height: 56)
-let menuPathSVG = fitPath(rawSE, into: menuTextBox, flipYForSVG: true)
+// Centered in the 100 x 100 viewBox (~16.4pt x 13.6pt at 20x20 menu bar size).
+let menuW: CGFloat = 76.0 * (1.0 + 11.0 / 573.0) * 1.02 * 1.04
+let menuH: CGFloat = 58.0 * (1.0 + 46.0 / 305.0) * 1.02
+let menuTextBox = CGRect(x: (100.0 - menuW) / 2.0, y: (100.0 - menuH) / 2.0, width: menuW, height: menuH)
+let menuPathSVG = fitPath(menuRawSE, into: menuTextBox, flipYForSVG: true, preserveAspect: false)
 let menuSVG = """
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100">
   <title>speakeasy SE</title>
