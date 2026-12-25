@@ -114,24 +114,26 @@ final class ModelDownloadManager: ObservableObject {
             do {
                 try await Self.downloadPack(pack) { [weak self] newState in
                     Task { @MainActor [weak self] in
-                        self?.states[pack.id] = newState
+                        // Guard against stale async callbacks overwriting terminal states (.installed / .failed / .paused).
+                        guard let self, self.activeTasks[pack.id] != nil else { return }
+                        self.states[pack.id] = newState
                     }
                 }
                 guard let self, !Task.isCancelled else { return }
-                self.states[pack.id] = .installed
                 self.activeTasks[pack.id] = nil
+                self.states[pack.id] = .installed
                 AppLog.shared.info("Model pack installed: \(pack.id)")
             } catch is CancellationError {
                 guard let self else { return }
+                self.activeTasks[pack.id] = nil
                 let partial = Self.partialBytes(for: pack)
                 self.states[pack.id] = partial > 0
                     ? .paused(progress: total > 0 ? Double(partial) / Double(total) : 0, downloadedBytes: partial, totalBytes: total)
                     : .notInstalled
-                self.activeTasks[pack.id] = nil
             } catch {
                 guard let self else { return }
-                self.states[pack.id] = .failed(message: error.localizedDescription)
                 self.activeTasks[pack.id] = nil
+                self.states[pack.id] = .failed(message: error.localizedDescription)
                 AppLog.shared.error("Model pack download failed id=\(pack.id): \(error.localizedDescription)")
             }
         }
@@ -218,7 +220,9 @@ final class ModelDownloadManager: ObservableObject {
             }
 
             onState(.verifying(file: file.path))
-            let digest = try sha256(of: part)
+            let digest = try await Task.detached(priority: .utility) {
+                try sha256(of: part)
+            }.value
             guard digest == file.sha256.lowercased() else {
                 try? fm.removeItem(at: part)
                 throw Failure("文件校验失败（SHA256 不匹配）：\(file.path)")
@@ -295,7 +299,7 @@ final class ModelDownloadManager: ObservableObject {
         }
     }
 
-    private static func sha256(of url: URL) throws -> String {
+    nonisolated private static func sha256(of url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
