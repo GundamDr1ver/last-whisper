@@ -9,4 +9,3 @@ Models/
 *.partial
 __pycache__/
 .native/
-.helpers/

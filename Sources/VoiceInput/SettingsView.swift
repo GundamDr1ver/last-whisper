@@ -4,14 +4,12 @@ import AppKit
 @MainActor
 final class SettingsDraft: ObservableObject {
     @Published var selection = AppSettings.load()
-    @Published var asrKey = ""
-    @Published var polishKey = ""
+    @Published var keys: [String: String] = [:]
     @Published var status = ""
     @Published var testingASR = false
     @Published var testingPolish = false
-    @Published private(set) var savedSelection = AppSettings()
-    @Published private(set) var savedASRKey = ""
-    @Published private(set) var savedPolishKey = ""
+    @Published private(set) var savedFingerprint: [String] = []
+    @Published private(set) var savedKeys: [String: String] = [:]
     private let writeKey: @Sendable (String, String) -> Bool
     private var loading = false
 
@@ -19,118 +17,237 @@ final class SettingsDraft: ObservableObject {
         self.writeKey = writeKey
     }
 
+    var fingerprint: [String] {
+        [
+            selection.recognitionMode.rawValue,
+            selection.localModel.rawValue,
+            selection.asrProviderID,
+            selection.asrEndpoint,
+            selection.asrModel,
+            selection.polishEnabled ? "1" : "0",
+            selection.polishAPIFormat.rawValue,
+            selection.polishEndpoint,
+            selection.polishModel,
+            selection.polishExtraParams
+        ]
+    }
+
     var dirty: Bool {
         guard loading else { return false }
-        return selection != savedSelection ||
-            trimmed(asrKey) != savedASRKey ||
-            trimmed(polishKey) != savedPolishKey
+        if fingerprint != savedFingerprint { return true }
+        if selection.recognitionMode == .online,
+           currentKey(selection.asrKeyAccount) != (savedKeys[selection.asrKeyAccount] ?? "") {
+            return true
+        }
+        if selection.polishEnabled,
+           currentKey(AppSettings.polishKeyAccount) != (savedKeys[AppSettings.polishKeyAccount] ?? "") {
+            return true
+        }
+        return false
     }
-    var busy: Bool { testingASR || testingPolish }
-    var hasSavedASRKey: Bool { !savedASRKey.isEmpty }
-    var hasSavedPolishKey: Bool { !savedPolishKey.isEmpty }
 
-    private func trimmed(_ value: String) -> String {
-        value.trimmingCharacters(in: .whitespacesAndNewlines)
+    var busy: Bool { testingASR || testingPolish }
+    var hasSavedASRKey: Bool { !(savedKeys[selection.asrKeyAccount] ?? "").isEmpty }
+    var hasSavedPolishKey: Bool { !(savedKeys[AppSettings.polishKeyAccount] ?? "").isEmpty }
+    var hasSavedKey: Bool { hasSavedASRKey }
+
+    private var keyAccounts: [String] {
+        var accounts = [selection.asrKeyAccount]
+        if !accounts.contains(AppSettings.polishKeyAccount) { accounts.append(AppSettings.polishKeyAccount) }
+        return accounts
+    }
+
+    private func currentKey(_ account: String) -> String {
+        (keys[account] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func load(defaults: UserDefaults = .standard) {
         guard !loading else { return }
         loading = true
         selection = .load(defaults)
-        savedSelection = selection
+        savedFingerprint = fingerprint
     }
 
     func loadKeys(
         readKey: @escaping @Sendable (String) -> String = { Keychain.read(account: $0) }
     ) async {
-        async let asr = Task.detached { readKey(AppSettings.asrKeyAccount) }.value
-        async let polish = Task.detached { readKey(AppSettings.polishKeyAccount) }.value
-        let (a, p) = await (asr, polish)
-        savedASRKey = a
-        savedPolishKey = p
-        if asrKey.isEmpty { asrKey = a }
-        if polishKey.isEmpty { polishKey = p }
+        for account in keyAccounts where savedKeys[account] == nil {
+            let value = await Task.detached { readKey(account) }.value
+            savedKeys[account] = value
+            if keys[account] == nil { keys[account] = value }
+        }
+    }
+
+    var asrProviderBinding: Binding<String> {
+        Binding(
+            get: { self.selection.asrProviderID },
+            set: { id in
+                guard let provider = ASRProvider.presets.first(where: { $0.id == id }) else { return }
+                self.selection.selectASR(provider)
+            }
+        )
+    }
+
+    var polishFormatBinding: Binding<PolishAPIFormat> {
+        Binding(
+            get: { self.selection.polishAPIFormat },
+            set: { format in self.selection.selectPolishAPIFormat(format) }
+        )
+    }
+
+    func keyBinding(_ account: String) -> Binding<String> {
+        Binding(get: { self.keys[account] ?? "" }, set: { self.editKey($0, account: account) })
+    }
+
+    func editKey(_ value: String, account: String) {
+        keys[account] = value
+        AppLog.shared.info("Key edited account=\(account) empty=\(value.isEmpty)")
+        status = "密钥尚未保存，请点击“保存设置”。"
     }
 
     func save(defaults: UserDefaults = .standard) async {
-        do {
-            if selection.asrMode == .online {
-                _ = try selection.validatedASRURL()
-                _ = try AppSettings.parseExtraParams(selection.asrExtraParams, label: "ASR")
+        let snapshot = selection
+        let asrAccount = snapshot.asrKeyAccount
+        let polishAccount = AppSettings.polishKeyAccount
+        let asrKey = currentKey(asrAccount)
+        let polishKey = currentKey(polishAccount)
+
+        if snapshot.recognitionMode == .online {
+            guard !asrKey.isEmpty else {
+                status = "请填写 ASR API 密钥。"
+                return
             }
-            if selection.polishEnabled && selection.polishMode == .online {
-                _ = try selection.validatedPolishURL()
-                _ = try AppSettings.parseExtraParams(selection.polishExtraParams, label: "润色")
+            do {
+                _ = try snapshot.validatedASRURL()
+            } catch {
+                status = error.localizedDescription
+                return
             }
-        } catch {
-            status = error.localizedDescription
+        }
+        if snapshot.polishEnabled {
+            guard !polishKey.isEmpty else {
+                status = "请填写润色 API 密钥。"
+                return
+            }
+            do {
+                _ = try snapshot.validatedPolishURL()
+                _ = try snapshot.validatedPolishExtraParams()
+            } catch {
+                status = error.localizedDescription
+                return
+            }
+        }
+
+        let writer = writeKey
+        if snapshot.recognitionMode == .online {
+            let saved = await Task.detached { writer(asrKey, asrAccount) }.value
+            guard saved else {
+                status = "ASR 密钥保存失败，请允许系统钥匙串访问后重试。"
+                AppLog.shared.error("Keychain save failed for account=\(asrAccount)")
+                return
+            }
+        }
+        if snapshot.polishEnabled {
+            let saved = await Task.detached { writer(polishKey, polishAccount) }.value
+            guard saved else {
+                status = "润色密钥保存失败，请允许系统钥匙串访问后重试。"
+                AppLog.shared.error("Keychain save failed for account=\(polishAccount)")
+                return
+            }
+        }
+        guard selection == snapshot else {
+            status = "设置在保存期间发生变化，请再次保存。"
             return
         }
 
-        let newASRKey = trimmed(asrKey)
-        let newPolishKey = trimmed(polishKey)
-        let writer = writeKey
-
-        if newASRKey != savedASRKey {
-            let ok = await Task.detached { writer(newASRKey, AppSettings.asrKeyAccount) }.value
-            guard ok else {
-                status = "ASR 密钥保存失败，请允许系统钥匙串访问后重试。"
-                return
-            }
-            savedASRKey = newASRKey
-            asrKey = newASRKey
-        }
-        if newPolishKey != savedPolishKey {
-            let ok = await Task.detached { writer(newPolishKey, AppSettings.polishKeyAccount) }.value
-            guard ok else {
-                status = "润色密钥保存失败，请允许系统钥匙串访问后重试。"
-                return
-            }
-            savedPolishKey = newPolishKey
-            polishKey = newPolishKey
-        }
-
         selection.save(defaults)
-        savedSelection = selection
-        CloudClient.prewarmEndpoints(for: selection, force: true)
-        status = "设置已保存，下次录音生效。"
-        AppLog.shared.info("Settings saved asrMode=\(selection.asrMode.rawValue) polishMode=\(selection.polishMode.rawValue) polishEnabled=\(selection.polishEnabled)")
+        if snapshot.recognitionMode == .online {
+            keys[asrAccount] = asrKey
+            savedKeys[asrAccount] = asrKey
+        }
+        if snapshot.polishEnabled {
+            keys[polishAccount] = polishKey
+            savedKeys[polishAccount] = polishKey
+        }
+        savedFingerprint = fingerprint
+        if snapshot.recognitionMode == .local, !snapshot.localModel.installed {
+            status = "设置已保存；请先下载所选本地模型再开始录音。"
+        } else {
+            status = "设置已保存，下次录音生效。"
+        }
+        AppLog.shared.info(
+            "Settings saved ASR=\(snapshot.recognitionMode.rawValue) provider=\(snapshot.asrProviderID) polish=\(snapshot.polishEnabled)"
+        )
+        if snapshot.recognitionMode == .online {
+            Task { await LocalRecognition.shared.unload() }
+        }
     }
 
-    func clearKey(account: String) async {
+    func clearSavedASRKey(readKey _: @escaping @Sendable (String) -> String = { Keychain.read(account: $0) }) async {
+        let account = selection.asrKeyAccount
         let writer = writeKey
         let cleared = await Task.detached { writer("", account) }.value
         guard cleared else {
             status = "清空密钥失败，请允许系统钥匙串访问后重试。"
+            AppLog.shared.error("Keychain delete failed for account=\(account)")
             return
         }
-        if account == AppSettings.asrKeyAccount {
-            asrKey = ""
-            savedASRKey = ""
-            status = "已清空 ASR 密钥。"
-        } else {
-            polishKey = ""
-            savedPolishKey = ""
-            status = "已清空润色密钥。"
+        guard selection.asrKeyAccount == account else {
+            savedKeys[account] = ""
+            status = "已清空原服务的密钥。"
+            return
         }
+        keys[account] = ""
+        savedKeys[account] = ""
+        status = "已清空当前 ASR 服务的密钥。"
+        AppLog.shared.info("Keychain key cleared account=\(account)")
+    }
+
+    /// Compatibility name for the old ASR-only settings screen.
+    func clearSavedKey(readKey: @escaping @Sendable (String) -> String = { Keychain.read(account: $0) }) async {
+        await clearSavedASRKey(readKey: readKey)
+    }
+
+    func clearSavedPolishKey() async {
+        let account = AppSettings.polishKeyAccount
+        let writer = writeKey
+        let cleared = await Task.detached { writer("", account) }.value
+        guard cleared else {
+            status = "清空润色密钥失败，请允许系统钥匙串访问后重试。"
+            AppLog.shared.error("Keychain delete failed for account=\(account)")
+            return
+        }
+        keys[account] = ""
+        savedKeys[account] = ""
+        status = "已清空在线润色密钥。"
+        AppLog.shared.info("Keychain key cleared account=\(account)")
     }
 
     func testASR() async {
         guard !testingASR else { return }
         testingASR = true
-        status = "正在测试 ASR…"
+        status = selection.recognitionMode == .local ? "正在测试本地 ASR…" : "正在测试 ASR…"
         defer { testingASR = false }
         do {
             guard let file = Bundle.module.url(forResource: "api-test", withExtension: "wav", subdirectory: "Resources") else {
                 throw Failure("测试音频缺失。")
             }
-            let output = try await RecordingRecognition.transcribe(
-                AudioSamples.load(file),
-                wavURL: file,
-                settings: selection,
-                key: trimmed(asrKey)
-            )
-            status = "ASR 通过：" + String(output.prefix(110))
+            let samples = try AudioSamples.load(file)
+            let output: String
+            if selection.recognitionMode == .local {
+                guard selection.localModel.installed else {
+                    throw Failure("请先下载所选本地模型。")
+                }
+                output = try await RecordingRecognition.transcribe(samples, settings: selection)
+                status = "本地 ASR 通过：" + String(output.prefix(110))
+            } else {
+                output = try await CloudRecognition.transcribe(
+                    samples,
+                    settings: selection,
+                    key: keys[selection.asrKeyAccount] ?? ""
+                )
+                status = "ASR 通过：" + String(output.prefix(110))
+            }
         } catch {
             status = "ASR 测试失败：" + error.localizedDescription
         }
@@ -139,18 +256,16 @@ final class SettingsDraft: ObservableObject {
     func testPolish() async {
         guard !testingPolish else { return }
         testingPolish = true
-        status = "正在测试润色…"
+        status = "正在测试在线润色…"
         defer { testingPolish = false }
         do {
-            let sample = "嗯那个我想问一下就是这个导出的功能啊我导出的时候它好像就是卡住了"
-            let output: String
-            switch selection.polishMode {
-            case .local:
-                guard let pack = selection.polishLocalPack else { throw Failure("未选择本地润色模型。") }
-                output = try await LocalInference.polish(sample, pack: pack, level: selection.polishLevel)
-            case .online:
-                output = try await CloudClient.polish(sample, settings: selection, key: trimmed(polishKey))
-            }
+            let context = PolishPrompt.makeContext(appName: "Xcode", windowTitle: "speakeasy 测试")
+            let output = try await PolishClient.polish(
+                PolishClient.testText,
+                settings: selection,
+                key: keys[AppSettings.polishKeyAccount] ?? "",
+                context: context
+            )
             status = "润色通过：" + String(output.prefix(110))
         } catch {
             status = "润色测试失败：" + error.localizedDescription
@@ -160,8 +275,8 @@ final class SettingsDraft: ObservableObject {
 
 struct SettingsView: View {
     @ObservedObject var model: DictationModel
-    @StateObject private var draft: SettingsDraft
-    @StateObject private var downloader = ModelDownloadManager.shared
+    @StateObject private var draft = SettingsDraft()
+    @ObservedObject private var downloads = ModelDownloads.shared
     @State private var permission = AccessibilityPermission.status()
     private let preview: Bool
 
@@ -179,12 +294,8 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            // 保留现有权限申请区域（兼容 macOS 27.3 系统与 App 保护覆盖）
             HStack {
-                Label(
-                    permissionTitle,
-                    systemImage: permission == .allApplications ? "checkmark.shield" : "exclamationmark.shield"
-                )
+                Label(permissionTitle, systemImage: permission == .allApplications ? "checkmark.shield" : "exclamationmark.shield")
                 Spacer()
                 if AccessibilityPermission.requiresManualApproval {
                     Button(permission == .limited ? "管理权限" : "打开权限列表") {
@@ -211,29 +322,26 @@ struct SettingsView: View {
             }
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
                     asrSection
                     polishSection
                 }
-                .padding(.trailing, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 2)
             }
 
             HStack {
-                Text("密钥保存在系统钥匙串；修改后需手动保存")
+                Text(draft.status)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
+                    .foregroundStyle(draft.status.contains("失败") ? Color.orange : Color.secondary)
+                    .lineLimit(3)
+                    .frame(maxWidth: .infinity, minHeight: 38, alignment: .topLeading)
+                Spacer(minLength: 8)
                 Button("保存设置") { Task { await draft.save() } }
                     .buttonStyle(.borderedProminent)
                     .disabled(!draft.dirty || draft.busy)
                     .keyboardShortcut(.defaultAction)
             }
-
-            Text(draft.status)
-                .font(.caption)
-                .foregroundStyle(draft.status.contains("失败") ? Color.orange : Color.secondary)
-                .lineLimit(3)
-                .frame(height: 40, alignment: .topLeading)
 
             HStack {
                 Text("诊断日志：~/.speakeasy/logs/speakeasy.log")
@@ -250,7 +358,10 @@ struct SettingsView: View {
         .task {
             guard !preview else { return }
             draft.load()
-            downloader.refreshAllStates()
+            await draft.loadKeys()
+        }
+        .task(id: draft.selection.asrKeyAccount) {
+            guard !preview else { return }
             await draft.loadKeys()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -262,239 +373,179 @@ struct SettingsView: View {
         switch permission {
         case .denied: return "请授予辅助功能权限"
         case .limited: return "已授权部分 App"
-        case .allApplications: return "自动输入权限已授权"
+        case .allApplications: return "辅助功能权限已授权"
         }
     }
-
-    // MARK: - 语音识别模型
 
     private var asrSection: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("语音识别模型").font(.headline)
-                    Spacer()
-                    Picker("运行模式", selection: $draft.selection.asrMode) {
-                        ForEach(ModelMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
+        GroupBox("语音识别") {
+            VStack(alignment: .leading, spacing: 9) {
+                Picker("识别方式", selection: $draft.selection.recognitionMode) {
+                    ForEach(RecognitionMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(width: 120)
                 }
+                .pickerStyle(.segmented)
 
-                if draft.selection.asrMode == .local {
-                    localModelList(
-                        packs: ModelCatalog.asrModels,
-                        selectedID: $draft.selection.asrLocalModelID
-                    )
-                    Text("模型目录：~/Library/Application Support/speakeasy/models（来源：say-it 官方清单）")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                if draft.selection.recognitionMode == .online {
+                    onlineASROptions
                 } else {
-                    Picker("模型类型", selection: $draft.selection.asrAPIFormat) {
-                        ForEach(APIFormat.asrFormats) { fmt in
-                            Text(fmt.title).tag(fmt)
-                        }
-                    }
-                    TextField("接口地址 (HTTPS 或 localhost)", text: $draft.selection.asrEndpoint)
-                    HStack {
-                        TextField("模型名称", text: $draft.selection.asrModel)
-                        SecureField("API 密钥", text: $draft.asrKey)
-                    }
-                    TextField("其他参数 JSON（可选，如 {\"language\":\"zh\"}）", text: $draft.selection.asrExtraParams)
-                        .font(.system(.caption, design: .monospaced))
-                    HStack {
-                        Button("清空已保存密钥", role: .destructive) {
-                            Task { await draft.clearKey(account: AppSettings.asrKeyAccount) }
-                        }
-                        .disabled(!draft.hasSavedASRKey || draft.busy)
-                        Spacer()
-                        if draft.testingASR { ProgressView().controlSize(.small) }
-                        Button("测试 ASR") { Task { await draft.testASR() } }
-                            .disabled(draft.busy || model.busy)
-                    }
-                    .font(.caption)
+                    localASROptions
                 }
             }
             .padding(8)
         }
     }
 
-    // MARK: - 润色模型
-
-    private var polishSection: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Toggle("润色模型", isOn: $draft.selection.polishEnabled)
-                        .font(.headline)
-                    Spacer()
-                    Picker("运行模式", selection: $draft.selection.polishMode) {
-                        ForEach(ModelMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(width: 120)
-                    .disabled(!draft.selection.polishEnabled)
-                }
-
-                if draft.selection.polishEnabled {
-                    HStack(spacing: 12) {
-                        Picker("整理程度", selection: $draft.selection.polishLevel) {
-                            ForEach(SayItRules.PolishLevel.allCases) { level in
-                                Text(level.title).tag(level)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: 170)
-
-                        if draft.selection.polishMode == .online {
-                            Picker("模板", selection: $draft.selection.polishTemplate) {
-                                ForEach(SayItRules.PolishTemplate.allCases) { tpl in
-                                    Text(tpl.title).tag(tpl)
-                                }
-                            }
-                        }
-                        Spacer()
-                    }
-                    .font(.caption)
-
-                    if draft.selection.polishMode == .local {
-                        localModelList(
-                            packs: ModelCatalog.polishModels,
-                            selectedID: $draft.selection.polishLocalModelID
-                        )
-                        Text("使用 say-it SayIt-Polish v2.2 提示词与自适应思考规则；失败时自动回退原文。")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Picker("模型类型", selection: $draft.selection.polishAPIFormat) {
-                            ForEach(APIFormat.polishFormats) { fmt in
-                                Text(fmt.title).tag(fmt)
-                            }
-                        }
-                        TextField("接口地址 (HTTPS 或 localhost)", text: $draft.selection.polishEndpoint)
-                        HStack {
-                            TextField("模型名称", text: $draft.selection.polishModel)
-                            SecureField("API 密钥", text: $draft.polishKey)
-                        }
-                        TextField("其他参数 JSON（可选，如 {\"temperature\":0.2,\"max_tokens\":2048}）", text: $draft.selection.polishExtraParams)
-                            .font(.system(.caption, design: .monospaced))
-                        HStack {
-                            Button("清空已保存密钥", role: .destructive) {
-                                Task { await draft.clearKey(account: AppSettings.polishKeyAccount) }
-                            }
-                            .disabled(!draft.hasSavedPolishKey || draft.busy)
-                            Spacer()
-                            if draft.testingPolish { ProgressView().controlSize(.small) }
-                            Button("测试润色") { Task { await draft.testPolish() } }
-                                .disabled(draft.busy || model.busy)
-                        }
-                        .font(.caption)
-                    }
-                } else {
-                    Text("已关闭润色，仅执行 say-it 本地文本清理规则后直接输入。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+    private var onlineASROptions: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Picker("预设", selection: draft.asrProviderBinding) {
+                ForEach(ASRProvider.presets) { provider in
+                    Text(provider.title).tag(provider.id)
                 }
             }
-            .padding(8)
+            TextField("接口地址", text: $draft.selection.asrEndpoint)
+            HStack {
+                TextField("模型名称", text: $draft.selection.asrModel)
+                SecureField("API 密钥", text: draft.keyBinding(draft.selection.asrKeyAccount))
+            }
+            HStack {
+                Text("密钥仅在点击“保存设置”后写入")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("清空已保存密钥", role: .destructive) {
+                    Task { await draft.clearSavedASRKey() }
+                }
+                .disabled(!draft.hasSavedASRKey || draft.busy)
+            }
+            HStack {
+                if draft.testingASR { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("测试 ASR API") { Task { await draft.testASR() } }
+                    .disabled(draft.busy || model.busy)
+            }
         }
     }
 
-    // MARK: - Downloadable Local Model List
-
-    private func localModelList(packs: [ModelPackSpec], selectedID: Binding<String>) -> some View {
-        VStack(spacing: 4) {
-            ForEach(packs) { pack in
-                let isSelected = selectedID.wrappedValue == pack.id
-                let state = downloader.state(for: pack)
-                HStack(spacing: 8) {
+    private var localASROptions: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(LocalModel.allCases, id: \.self) { localModel in
+                HStack(spacing: 10) {
                     Button {
-                        selectedID.wrappedValue = pack.id
+                        draft.selection.localModel = localModel
                     } label: {
-                        Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
-                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        Image(systemName: draft.selection.localModel == localModel ? "largecircle.fill.circle" : "circle")
                     }
                     .buttonStyle(.plain)
+                    .disabled(downloads.removing.contains(localModel))
+                    .accessibilityLabel("选择 " + localModel.title)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(pack.name).font(.caption.weight(isSelected ? .semibold : .regular))
-                            Text(pack.quantization)
-                                .font(.caption2)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(Color.secondary.opacity(0.15))
-                                .cornerRadius(3)
-                            Text(pack.engine.label)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Text(pack.formattedSize)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        switch state {
-                        case .downloading(let progress, let done, let total, let bps):
-                            HStack(spacing: 6) {
-                                ProgressView(value: progress)
-                                    .frame(maxWidth: 140)
-                                let speed = bps > 0 ? " · \(ByteCountFormatter.string(fromByteCount: Int64(bps), countStyle: .file))/s" : ""
-                                Text("\(Int(progress * 100))% (\(ByteCountFormatter.string(fromByteCount: done, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file)))\(speed)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        case .verifying(let file):
-                            Text("正在校验 \(file)…")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        case .paused(let progress, _, _):
-                            Text("已暂停 \(Int(progress * 100))%")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                        case .failed(let message):
-                            Text(message)
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                                .lineLimit(1)
-                        default:
-                            EmptyView()
-                        }
+                        Text(localModel.title).font(.callout)
+                        Text(downloads.messages[localModel] ?? (localModel.installed ? "已安装 · \(localModel.detail)" : localModel.detail))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
                     }
-
-                    Spacer()
-
-                    switch state {
-                    case .notInstalled, .failed:
-                        Button("下载") { downloader.startDownload(pack) }
-                            .controlSize(.small)
-                    case .paused:
-                        Button("继续") { downloader.startDownload(pack) }
-                            .controlSize(.small)
-                        Button("删除", role: .destructive) { downloader.cancelAndDelete(pack) }
-                            .controlSize(.small)
-                    case .downloading:
-                        Button("暂停") { downloader.pauseDownload(pack) }
-                            .controlSize(.small)
-                    case .verifying:
+                    Spacer(minLength: 0)
+                    if downloads.removing.contains(localModel) {
                         ProgressView().controlSize(.small)
-                    case .installed:
-                        Label("已下载", systemImage: "checkmark.circle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.green)
-                        Button("删除", role: .destructive) { downloader.cancelAndDelete(pack) }
-                            .controlSize(.small)
+                    } else if let progress = downloads.progress[localModel] {
+                        CircularDownloadProgress(value: progress)
+                        Button("取消") { downloads.cancel(localModel) }.font(.caption)
+                    } else if localModel.installed {
+                        Button("删除", role: .destructive) {
+                            Task {
+                                guard self.model.phase == .idle else { return }
+                                await downloads.remove(localModel)
+                            }
+                        }
+                        .disabled(self.model.phase != .idle)
+                        .accessibilityLabel("删除 " + localModel.title)
+                    } else {
+                        Button(downloads.messages[localModel]?.hasPrefix("下载失败") == true ? "重试" : "下载") {
+                            downloads.download(localModel)
+                        }
                     }
                 }
-                .padding(.vertical, 3)
-                .padding(.horizontal, 6)
-                .background(isSelected ? Color.accentColor.opacity(0.08) : Color.clear)
-                .cornerRadius(6)
+                .frame(minHeight: 42)
+            }
+            HStack {
+                if draft.testingASR { ProgressView().controlSize(.small) }
+                Text("本地识别仅在本机处理，不上传音频。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("测试本地 ASR") { Task { await draft.testASR() } }
+                    .disabled(draft.busy || model.busy)
             }
         }
+    }
+
+    private var polishSection: some View {
+        GroupBox("在线润色") {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    Toggle("启用在线润色", isOn: $draft.selection.polishEnabled)
+                        .font(.callout.weight(.medium))
+                    Spacer()
+                    Text("仅支持在线 API，识别后追加一次文本请求")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Picker("API 标准", selection: draft.polishFormatBinding) {
+                    ForEach(PolishAPIFormat.allCases) { format in
+                        Text(format.title).tag(format)
+                    }
+                }
+                TextField("接口地址", text: $draft.selection.polishEndpoint)
+                HStack {
+                    TextField("模型名称", text: $draft.selection.polishModel)
+                    SecureField("API 密钥", text: draft.keyBinding(AppSettings.polishKeyAccount))
+                }
+                Text("其他参数 JSON（会合并进请求体）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextEditor(text: $draft.selection.polishExtraParams)
+                    .frame(minHeight: 54, maxHeight: 76)
+                    .font(.system(.callout, design: .monospaced))
+                HStack {
+                    Text("密钥仅在点击“保存设置”后写入")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("清空已保存密钥", role: .destructive) {
+                        Task { await draft.clearSavedPolishKey() }
+                    }
+                    .disabled(!draft.hasSavedPolishKey || draft.busy)
+                }
+                HStack {
+                    if draft.testingPolish { ProgressView().controlSize(.small) }
+                    Text("失败时回退到识别结果，不会输入半句话。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("测试润色 API") { Task { await draft.testPolish() } }
+                        .disabled(draft.busy || model.busy)
+                }
+            }
+            .padding(8)
+        }
+    }
+}
+
+struct CircularDownloadProgress: View {
+    let value: Double
+    var body: some View {
+        ZStack {
+            Circle().stroke(.secondary.opacity(0.2), lineWidth: 3)
+            Circle()
+                .trim(from: 0, to: value)
+                .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+        }
+        .frame(width: 20, height: 20)
+        .accessibilityLabel("下载 \(Int(value * 100))%")
     }
 }

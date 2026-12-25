@@ -1,116 +1,155 @@
 import Foundation
 
-enum ModelMode: String, CaseIterable, Identifiable, Codable, Sendable {
-    case local
+enum RecognitionMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case online
+    case local
 
     var id: String { rawValue }
     var title: String { self == .local ? "本地" : "在线" }
 }
 
-/// API wire format types (no vendor presets!).
-enum APIFormat: String, CaseIterable, Identifiable, Codable, Sendable {
+enum PolishAPIFormat: String, CaseIterable, Identifiable, Codable, Sendable {
     case openaiChat = "openai-chat"
-    case openaiAudio = "openai-audio"
-    case anthropic = "anthropic"
-    case gemini = "gemini"
+    case anthropic
+    case gemini
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .openaiChat: return "OpenAI 兼容 (Chat Completions)"
-        case .openaiAudio: return "OpenAI Audio (Transcriptions)"
-        case .anthropic: return "Anthropic (Messages)"
-        case .gemini: return "Gemini (generateContent)"
+        case .openaiChat: return "OpenAI 兼容（Chat Completions）"
+        case .anthropic: return "Anthropic（Messages）"
+        case .gemini: return "Gemini（generateContent）"
         }
     }
-
-    static let asrFormats: [APIFormat] = [.openaiChat, .openaiAudio, .anthropic, .gemini]
-    static let polishFormats: [APIFormat] = [.openaiChat, .anthropic, .gemini]
 }
 
+struct ASRProvider: Identifiable, Codable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let endpoint: String
+    let model: String
+
+    var keyAccount: String { "asr-" + id }
+
+    static let mimo = Self(
+        id: "mimo",
+        title: "MiMo ASR",
+        endpoint: "https://api.xiaomimimo.com/v1/chat/completions",
+        model: "mimo-v2.5-asr"
+    )
+    static let qwen = Self(
+        id: "qwen",
+        title: "Qwen ASR",
+        endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        model: "qwen3-asr-flash"
+    )
+
+    static let presets = [mimo, qwen]
+}
+
+enum PolishDefaults {
+    static let endpoint = "https://api.xiaomimimo.com/v1/chat/completions"
+    static let model = "mimo-v2.6-flash"
+    static let extraParams = #"{"temperature":0.2,"max_completion_tokens":4096,"thinking":{"type":"disabled"}}"#
+
+    static let anthropicEndpoint = "https://api.xiaomimimo.com/anthropic/v1/messages"
+    static let anthropicExtraParams = #"{"temperature":0.2,"max_tokens":4096,"thinking":{"type":"disabled"}}"#
+
+    static let geminiEndpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    static let geminiModel = "gemini-2.5-flash"
+    static let geminiExtraParams = #"{"generationConfig":{"temperature":0.2,"maxOutputTokens":4096}}"#
+}
+
+/// All persisted choices for speech recognition and the optional online polisher.
 struct AppSettings: Equatable, Sendable {
-    // Keychain accounts (no vendor-specific keys)
-    static let asrKeyAccount = "asr-online"
     static let polishKeyAccount = "polish-online"
 
     // ASR
-    var asrMode: ModelMode = .online
-    var asrLocalModelID: String = ModelCatalog.asrModels[0].id
-    var asrAPIFormat: APIFormat = .openaiChat
-    var asrEndpoint: String = ""
-    var asrModel: String = ""
-    var asrExtraParams: String = ""
+    var recognitionMode: RecognitionMode = .online
+    var localModel: LocalModel = .qwen
+    var asrProviderID = ASRProvider.mimo.id
+    var asrEndpoint = ASRProvider.mimo.endpoint
+    var asrModel = ASRProvider.mimo.model
 
-    // Polish
-    var polishEnabled: Bool = true
-    var polishMode: ModelMode = .online
-    var polishLocalModelID: String = ModelCatalog.polishModels[0].id
-    var polishAPIFormat: APIFormat = .openaiChat
-    var polishEndpoint: String = ""
-    var polishModel: String = ""
-    var polishExtraParams: String = ""
-    var polishLevel: SayItRules.PolishLevel = .medium
-    var polishTemplate: SayItRules.PolishTemplate = .contextAwarePolish
+    // Online polishing only
+    var polishEnabled = false
+    var polishAPIFormat: PolishAPIFormat = .openaiChat
+    var polishEndpoint = PolishDefaults.endpoint
+    var polishModel = PolishDefaults.model
+    var polishExtraParams = PolishDefaults.extraParams
 
-    var asrLocalPack: ModelPackSpec? { ModelCatalog.pack(id: asrLocalModelID) }
-    var polishLocalPack: ModelPackSpec? { ModelCatalog.pack(id: polishLocalModelID) }
+    var asrProvider: ASRProvider {
+        ASRProvider.presets.first(where: { $0.id == asrProviderID }) ?? .mimo
+    }
+    var asrKeyAccount: String { asrProvider.keyAccount }
 
     static func load(_ defaults: UserDefaults = .standard) -> Self {
-        var s = Self()
-        if let raw = defaults.string(forKey: "asrMode"), let mode = ModelMode(rawValue: raw) { s.asrMode = mode }
-        if let id = defaults.string(forKey: "asrLocalModelID"), ModelCatalog.asrModels.contains(where: { $0.id == id }) {
-            s.asrLocalModelID = id
+        var settings = Self()
+        if let raw = defaults.string(forKey: "asrModeV2"), let mode = RecognitionMode(rawValue: raw) {
+            settings.recognitionMode = mode
         }
-        if let raw = defaults.string(forKey: "asrAPIFormat"), let fmt = APIFormat(rawValue: raw), APIFormat.asrFormats.contains(fmt) {
-            s.asrAPIFormat = fmt
+        if let raw = defaults.string(forKey: "localModel"), let model = LocalModel(rawValue: raw) {
+            settings.localModel = model
         }
-        s.asrEndpoint = defaults.string(forKey: "asrEndpoint") ?? defaults.string(forKey: "onlineASREndpoint") ?? ""
-        s.asrModel = defaults.string(forKey: "asrModel") ?? defaults.string(forKey: "onlineASRModel") ?? ""
-        s.asrExtraParams = defaults.string(forKey: "asrExtraParams") ?? ""
+        if let raw = defaults.string(forKey: "onlineASRProvider"), ASRProvider.presets.contains(where: { $0.id == raw }) {
+            settings.asrProviderID = raw
+        }
+        settings.asrEndpoint = defaults.string(forKey: "onlineASREndpoint") ?? Self().asrEndpoint
+        settings.asrModel = defaults.string(forKey: "onlineASRModel") ?? Self().asrModel
 
-        if defaults.object(forKey: "polishEnabled") != nil {
-            s.polishEnabled = defaults.bool(forKey: "polishEnabled")
+        if defaults.object(forKey: "onlinePolishEnabled") != nil {
+            settings.polishEnabled = defaults.bool(forKey: "onlinePolishEnabled")
         }
-        if let raw = defaults.string(forKey: "polishMode"), let mode = ModelMode(rawValue: raw) { s.polishMode = mode }
-        if let id = defaults.string(forKey: "polishLocalModelID"), ModelCatalog.polishModels.contains(where: { $0.id == id }) {
-            s.polishLocalModelID = id
+        if let raw = defaults.string(forKey: "onlinePolishAPIFormat"),
+           let format = PolishAPIFormat(rawValue: raw) {
+            settings.polishAPIFormat = format
         }
-        if let raw = defaults.string(forKey: "polishAPIFormat"), let fmt = APIFormat(rawValue: raw), APIFormat.polishFormats.contains(fmt) {
-            s.polishAPIFormat = fmt
-        }
-        s.polishEndpoint = defaults.string(forKey: "polishEndpoint") ?? ""
-        s.polishModel = defaults.string(forKey: "polishModel") ?? ""
-        s.polishExtraParams = defaults.string(forKey: "polishExtraParams") ?? ""
-        if let raw = defaults.string(forKey: "polishLevel"), let lvl = SayItRules.PolishLevel(rawValue: raw) {
-            s.polishLevel = lvl
-        }
-        if let raw = defaults.string(forKey: "polishTemplate"), let tpl = SayItRules.PolishTemplate(rawValue: raw) {
-            s.polishTemplate = tpl
-        }
-        return s
+        settings.polishEndpoint = defaults.string(forKey: "onlinePolishEndpoint") ?? Self().polishEndpoint
+        settings.polishModel = defaults.string(forKey: "onlinePolishModel") ?? Self().polishModel
+        settings.polishExtraParams = defaults.string(forKey: "onlinePolishExtraParams") ?? Self().polishExtraParams
+        return settings
     }
 
     func save(_ defaults: UserDefaults = .standard) {
-        defaults.set(asrMode.rawValue, forKey: "asrMode")
-        defaults.set(asrLocalModelID, forKey: "asrLocalModelID")
-        defaults.set(asrAPIFormat.rawValue, forKey: "asrAPIFormat")
-        defaults.set(asrEndpoint, forKey: "asrEndpoint")
-        defaults.set(asrModel, forKey: "asrModel")
-        defaults.set(asrExtraParams, forKey: "asrExtraParams")
+        defaults.set(recognitionMode.rawValue, forKey: "asrModeV2")
+        defaults.set(localModel.rawValue, forKey: "localModel")
+        defaults.set(asrProviderID, forKey: "onlineASRProvider")
+        defaults.set(asrEndpoint, forKey: "onlineASREndpoint")
+        defaults.set(asrModel, forKey: "onlineASRModel")
 
-        defaults.set(polishEnabled, forKey: "polishEnabled")
-        defaults.set(polishMode.rawValue, forKey: "polishMode")
-        defaults.set(polishLocalModelID, forKey: "polishLocalModelID")
-        defaults.set(polishAPIFormat.rawValue, forKey: "polishAPIFormat")
-        defaults.set(polishEndpoint, forKey: "polishEndpoint")
-        defaults.set(polishModel, forKey: "polishModel")
-        defaults.set(polishExtraParams, forKey: "polishExtraParams")
-        defaults.set(polishLevel.rawValue, forKey: "polishLevel")
-        defaults.set(polishTemplate.rawValue, forKey: "polishTemplate")
-
+        defaults.set(polishEnabled, forKey: "onlinePolishEnabled")
+        defaults.set(polishAPIFormat.rawValue, forKey: "onlinePolishAPIFormat")
+        defaults.set(polishEndpoint, forKey: "onlinePolishEndpoint")
+        defaults.set(polishModel, forKey: "onlinePolishModel")
+        defaults.set(polishExtraParams, forKey: "onlinePolishExtraParams")
         NotificationCenter.default.post(name: .onlineSettingsChanged, object: nil)
+    }
+
+    mutating func selectASR(_ provider: ASRProvider) {
+        asrProviderID = provider.id
+        asrEndpoint = provider.endpoint
+        asrModel = provider.model
+    }
+
+    /// Selecting an API standard fills the matching wire-format defaults.
+    /// OpenAI-compatible is the default and uses Xiaomi MiMo v2.6 Flash.
+    mutating func selectPolishAPIFormat(_ format: PolishAPIFormat) {
+        polishAPIFormat = format
+        switch format {
+        case .openaiChat:
+            polishEndpoint = PolishDefaults.endpoint
+            polishModel = PolishDefaults.model
+            polishExtraParams = PolishDefaults.extraParams
+        case .anthropic:
+            polishEndpoint = PolishDefaults.anthropicEndpoint
+            polishModel = PolishDefaults.model
+            polishExtraParams = PolishDefaults.anthropicExtraParams
+        case .gemini:
+            polishEndpoint = PolishDefaults.geminiEndpoint
+            polishModel = PolishDefaults.geminiModel
+            polishExtraParams = PolishDefaults.geminiExtraParams
+        }
     }
 
     func validatedASRURL() throws -> URL {
@@ -121,33 +160,28 @@ struct AppSettings: Equatable, Sendable {
         try Self.validatedURL(polishEndpoint, model: polishModel, label: "润色")
     }
 
-    static func parseExtraParams(_ raw: String, label: String) throws -> [String: Any] {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [:] }
-        guard let data = trimmed.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw Failure("\(label) 其他参数必须是有效的 JSON 对象，例如 {\"temperature\": 0.2}。")
+    func validatedPolishExtraParams() throws -> [String: Any] {
+        let raw = polishExtraParams.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return [:] }
+        guard let data = raw.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw Failure("润色其他参数必须是有效的 JSON 对象，例如 {\"temperature\": 0.2}。")
         }
-        return obj
+        return object
     }
 
     private static func validatedURL(_ endpoint: String, model: String, label: String) throws -> URL {
         let endpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: endpoint),
-              let scheme = url.scheme?.lowercased(),
-              let host = url.host?.lowercased(), !host.isEmpty,
-              url.user == nil, url.password == nil, url.fragment == nil,
-              !model.isEmpty else {
-            throw Failure("请填写有效的 \(label) 接口地址和模型名称。")
-        }
-        let isLocalHTTP = scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1")
-        guard scheme == "https" || isLocalHTTP else {
-            throw Failure("\(label) 接口地址仅支持 HTTPS（或本地 localhost/127.0.0.1 HTTP）。")
+        guard let url = URL(string: endpoint), url.scheme == "https", let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil, url.fragment == nil, url.query == nil, !model.isEmpty else {
+            throw Failure("请填写有效的 \(label) HTTPS 接口地址和模型名称。")
         }
         return url
     }
 }
+
+typealias OnlineSettings = AppSettings
 
 extension Notification.Name {
     static let onlineSettingsChanged = Notification.Name("onlineSettingsChanged")

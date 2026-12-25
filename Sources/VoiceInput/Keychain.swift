@@ -12,14 +12,6 @@ private final class CredentialCache: @unchecked Sendable {
 enum Keychain {
     private static let cache = CredentialCache()
     static let service = "local.voiceinput.api"
-    static func preload(accounts: [String]) {
-        Task.detached(priority: .utility) {
-            for account in accounts {
-                _ = read(account: account)
-            }
-        }
-    }
-
     static func read(account: String, interactive: Bool = false) -> String {
         if let value = cache.get(account) { return value }
         var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
@@ -30,9 +22,7 @@ enum Keychain {
         var item: CFTypeRef?
         let readStatus = SecItemCopyMatching(query as CFDictionary, &item)
         guard readStatus == errSecSuccess, let data = item as? Data else {
-            if readStatus == errSecItemNotFound {
-                cache.set(account, "")
-            } else {
+            if readStatus != errSecItemNotFound {
                 AppLog.shared.error("Keychain read failed account=\(account) status=\(readStatus)")
             }
             return ""

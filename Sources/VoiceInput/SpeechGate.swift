@@ -12,60 +12,38 @@ enum AudioSignalGate {
     static let absoluteFloor: Float = 0.0015
 
     static func decide(samples: [Float]) -> SpeechDecision {
-        let total = samples.count
-        guard total >= frameSize * 4 else {
+        guard samples.count >= frameSize * 4 else {
             return SpeechDecision(ranges: [], peakAmplitude: 0)
         }
-        let frameCount = (total + frameSize - 1) / frameSize
-        var levels = [Float]()
-        levels.reserveCapacity(frameCount)
+        var levels: [Float] = []
+        levels.reserveCapacity(samples.count / frameSize + 1)
         var peak: Float = 0
-
-        samples.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            var start = 0
-            while start < total {
-                let end = min(total, start + frameSize)
-                var energy: Float = 0
-                var localPeak: Float = peak
-                var i = start
-                while i < end {
-                    let raw = base[i]
-                    let value = raw.isFinite ? raw : 0
-                    let mag = abs(value)
-                    if mag > localPeak { localPeak = mag }
-                    energy += value * value
-                    i += 1
-                }
-                peak = localPeak
-                levels.append(sqrt(energy / Float(end - start)))
-                start = end
+        for start in stride(from: 0, to: samples.count, by: frameSize) {
+            let end = min(samples.count, start + frameSize)
+            var energy: Float = 0
+            for index in start..<end {
+                let value = samples[index].isFinite ? samples[index] : 0
+                peak = max(peak, abs(value))
+                energy += value * value
             }
+            levels.append(sqrt(energy / Float(end - start)))
         }
-
         guard peak >= absoluteFloor * 1.5 else {
             return SpeechDecision(ranges: [], peakAmplitude: peak)
         }
-
         let sorted = levels.sorted()
         let percentileIndex = min(sorted.count - 1, max(0, sorted.count / 5))
         let noiseFloor = sorted[percentileIndex]
         let threshold = max(absoluteFloor, noiseFloor * 1.6)
-
-        var firstVoice = -1
-        var lastVoice = -1
-        var voiceCount = 0
-        for index in 0..<levels.count where levels[index] >= threshold {
-            if firstVoice == -1 { firstVoice = index }
-            lastVoice = index
-            voiceCount += 1
+        var voiceFrames: [Int] = []
+        for (index, level) in levels.enumerated() where level >= threshold {
+            voiceFrames.append(index)
         }
-        guard voiceCount >= 3 else {
+        guard voiceFrames.count >= 3 else {
             return SpeechDecision(ranges: [], peakAmplitude: peak)
         }
-
-        let lower = max(0, firstVoice * frameSize - 3200)
-        let upper = min(total, (lastVoice + 1) * frameSize + 4800)
+        let lower = max(0, voiceFrames[0] * frameSize - 3200)
+        let upper = min(samples.count, (voiceFrames[voiceFrames.count - 1] + 1) * frameSize + 4800)
         return SpeechDecision(ranges: [lower..<upper], peakAmplitude: peak)
     }
 }
