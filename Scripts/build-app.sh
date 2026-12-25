@@ -1,7 +1,6 @@
 #!/bin/zsh
 set -euo pipefail
 cd "${0:A:h:h}"
-[[ -f .native/libwetext_processor_c.dylib ]] || ./Scripts/build-text-normalizer.sh
 BUILD_DIR="${TMPDIR:-/private/tmp}/voiceinput-swift-build"
 export CLANG_MODULE_CACHE_PATH="$BUILD_DIR/clang-cache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$BUILD_DIR/module-cache"
@@ -10,14 +9,6 @@ APP_OUTPUT="$PWD/build/speakeasy.app"
 APP="$BUILD_DIR/speakeasy.app"
 mkdir -p "$APP/Contents/MacOS"
 cp "$BUILD_DIR/release/VoiceInput" "$APP/Contents/MacOS/VoiceInput"
-mkdir -p "$APP/Contents/Frameworks"
-cp "$PWD/.native/libwetext_processor_c.dylib" "$APP/Contents/Frameworks/"
-install_name_tool -delete_rpath "$PWD/.native" "$APP/Contents/MacOS/VoiceInput"
-install_name_tool -add_rpath '@executable_path/../Frameworks' "$APP/Contents/MacOS/VoiceInput"
-for voiceinput_library in "$APP/Contents/Frameworks/"*.dylib; do
-    xattr -c "$voiceinput_library"
-    codesign --force --sign - "$voiceinput_library"
-done
 mkdir -p "$APP/Contents/Resources"
 cp -R "$BUILD_DIR/release/VoiceInput_VoiceInput.bundle" "$APP/Contents/Resources/"
 ICONSET="$BUILD_DIR/AppIcon.iconset"

@@ -158,7 +158,7 @@ private final class SSEConnection: NSObject, URLSessionDataDelegate, @unchecked 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            finish(CloudRecognition.httpFailure(code))
+            finish(CloudClient.httpFailure(code))
             completionHandler(.cancel)
             return
         }

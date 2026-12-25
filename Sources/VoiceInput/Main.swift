@@ -8,7 +8,7 @@ import Combine
 struct VoiceInputApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     var body: some Scene {
-        Settings { SettingsView(model: delegate.model).frame(width: 560, height: 460).padding(24) }.defaultLaunchBehavior(.suppressed)
+        Settings { SettingsView(model: delegate.model).frame(width: 600, height: 600).padding(20) }.defaultLaunchBehavior(.suppressed)
     }
 }
 
@@ -38,11 +38,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if ProcessInfo.processInfo.arguments.contains("--normalization-smoke") {
             Task {
-                var report: [String: Any]
-                do {
-                    let output = try await NumberNormalization.shared.normalize("版本零点三点八，价格零点零五元。")
-                    report = ["success": output == "版本0.3.8，价格0.05元。", "text": output, "noAPIRequests": true, "noMicrophone": true]
-                } catch { report = ["success": false, "error": error.localizedDescription] }
+                let output = SayItRules.applyLocalRules("嗯，那个，我我今天想问一下um这个问题，，，。")
+                let report: [String: Any] = ["success": !output.isEmpty, "text": output, "noAPIRequests": true, "noMicrophone": true]
                 let path = ProcessInfo.processInfo.environment["VOICEINPUT_NORMALIZATION_REPORT"] ?? "/private/tmp/speakeasy-normalization.json"
                 if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) { try? data.write(to: URL(fileURLWithPath: path)) }
                 NSApp.terminate(nil)
@@ -58,11 +55,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         withExtension: "wav",
                         subdirectory: "Resources"
                     ) else { throw Failure("测试音频缺失。") }
-                    let settings = OnlineSettings.load()
-                    let text = try await CloudRecognition.transcribe(
+                    let settings = AppSettings.load()
+                    let text = try await RecordingRecognition.transcribe(
                         AudioSamples.load(file),
+                        wavURL: file,
                         settings: settings,
-                        key: Keychain.read(account: settings.asrKeyAccount)
+                        key: Keychain.read(account: AppSettings.asrKeyAccount)
                     )
                     report = ["success": true, "text": text]
                 } catch {
@@ -175,11 +173,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         let content = SettingsView(model: model)
-            .frame(width: 560, height: 460)
-            .padding(24)
+            .frame(width: 600, height: 600)
+            .padding(20)
             .background(Color(nsColor: .windowBackgroundColor))
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 608, height: 508),
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 640),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -201,8 +199,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func renderSettingsPreview() {
         let directory = ProcessInfo.processInfo.environment["VOICEINPUT_UI_REPORT"] ?? "/private/tmp"
         let draft = SettingsDraft()
-        let view = NSHostingView(rootView: SettingsView(model: model, draft: draft, preview: true).frame(width: 560, height: 460).padding(24).background(Color(nsColor: .windowBackgroundColor)))
-        let settingsWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 608, height: 508), styleMask: [.titled], backing: .buffered, defer: false)
+        let view = NSHostingView(rootView: SettingsView(model: model, draft: draft, preview: true).frame(width: 600, height: 600).padding(20).background(Color(nsColor: .windowBackgroundColor)))
+        let settingsWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 640), styleMask: [.titled], backing: .buffered, defer: false)
         settingsWindow.contentView = view
         settingsWindow.orderFront(nil)
         view.layoutSubtreeIfNeeded()
@@ -352,7 +350,7 @@ final class DictationModel: ObservableObject {
     private var tapInstalled = false
     private var hotKey = DictationHotKey()
     private(set) var wasCancelled = false
-    private var settings = OnlineSettings()
+    private var settings = AppSettings()
     private var session = UUID()
     var busy: Bool { phase == .preparing || phase == .processing }
     var recording: Bool { phase == .recording }
@@ -516,36 +514,64 @@ final class DictationModel: ObservableObject {
         }
         do {
             try delivery.capture()
+            let activeAppName = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
             message = "正在识别…"
             let task = Task.detached {
                 let samples = try AudioSamples.load(capture.url)
-                let key = Keychain.read(account: choice.asrKeyAccount)
-                return try await RecordingRecognition.transcribe(samples, settings: choice, key: key)
+                let key = Keychain.read(account: AppSettings.asrKeyAccount)
+                return try await RecordingRecognition.transcribe(samples, wavURL: capture.url, settings: choice, key: key)
             }
             recognitionTask = task
             let raw = try await task.value
             guard session == id else { return }
-            let asrText: String
-            do { asrText = try await NumberNormalization.shared.normalize(raw).trimmingCharacters(in: .whitespacesAndNewlines) }
-            catch is CancellationError { return }
-            catch { asrText = raw.trimmingCharacters(in: .whitespacesAndNewlines) }
-            guard session == id else { return }
-            guard !asrText.isEmpty else {
+            let cleaned = SayItRules.applyLocalRules(raw)
+            guard !cleaned.isEmpty else {
                 needsAttention = true
                 message = "未检测到有效语音，未输入文字。"
                 return
             }
-            text = asrText
-            guard session == id else { return }
-            guard !text.isEmpty else {
-                needsAttention = true
-                message = "未检测到有效语音，未输入文字。"
-                return
+            var finalText = cleaned
+            var polishFallbackMessage: String?
+            if choice.polishEnabled {
+                message = "正在润色…"
+                do {
+                    switch choice.polishMode {
+                    case .local:
+                        guard let pack = choice.polishLocalPack else {
+                            throw Failure("未选择本地润色模型。")
+                        }
+                        finalText = try await LocalInference.polish(
+                            cleaned,
+                            pack: pack,
+                            level: choice.polishLevel,
+                            appName: activeAppName
+                        )
+                    case .online:
+                        let polishKey = Keychain.read(account: AppSettings.polishKeyAccount)
+                        finalText = try await CloudClient.polish(
+                            cleaned,
+                            settings: choice,
+                            key: polishKey,
+                            appName: activeAppName
+                        )
+                    }
+                    finalText = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if finalText.isEmpty { finalText = cleaned }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    // say-it rule: fail_with_raw_fallback — never drop dictation on polish failure.
+                    AppLog.shared.error("Polish failed, falling back to cleaned ASR text: \(error.localizedDescription)")
+                    finalText = cleaned
+                    polishFallbackMessage = "润色失败，已回退原文"
+                }
             }
+            text = finalText
+            guard session == id else { return }
             try await delivery.deliver(text)
             guard session == id else { return }
             timingSummary += String(format: " · 处理 %.2f 秒", Date().timeIntervalSince(started))
-            message = "已输入"
+            message = polishFallbackMessage ?? "已输入"
             AppLog.shared.info("Recognition delivered")
         } catch {
             guard session == id else { return }

@@ -73,7 +73,8 @@ enum AudioSamples {
 enum RecordingRecognition {
     static func transcribe(
         _ samples: [Float],
-        settings: OnlineSettings,
+        wavURL: URL? = nil,
+        settings: AppSettings,
         key: String,
         session: URLSession = .shared
     ) async throws -> String {
@@ -81,7 +82,22 @@ enum RecordingRecognition {
         guard let first = decision.ranges.first, let last = decision.ranges.last else { return "" }
         let speech = Array(samples[first.lowerBound..<last.upperBound])
         try Task.checkCancellation()
-        return try await CloudRecognition.transcribe(speech, settings: settings, key: key, session: session)
+        switch settings.asrMode {
+        case .local:
+            guard let pack = settings.asrLocalPack else {
+                throw Failure("未选择有效的本地语音识别模型。")
+            }
+            if let wavURL {
+                return try await LocalInference.transcribe(wavURL: wavURL, pack: pack)
+            }
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("speakeasy-asr-\(UUID().uuidString).wav")
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+            try PCM16.wave(speech).write(to: tempURL)
+            return try await LocalInference.transcribe(wavURL: tempURL, pack: pack)
+        case .online:
+            return try await CloudClient.transcribe(speech, settings: settings, key: key, session: session)
+        }
     }
 }
 

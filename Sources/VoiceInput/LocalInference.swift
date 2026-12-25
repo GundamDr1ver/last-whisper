@@ -1,0 +1,167 @@
+import Foundation
+
+/// Runs downloaded say-it local ASR & Polish models via external local binaries when available
+/// (bundled in `Contents/Helpers/` or installed on `PATH`), using say-it's exact prompt format,
+/// think-block stripping, and long-text chunking.
+enum LocalInference {
+    static func transcribe(wavURL: URL, pack: ModelPackSpec) async throws -> String {
+        guard ModelDownloadManager.isInstalled(pack) else {
+            throw Failure("本地语音模型「\(pack.name)」尚未下载，请在设置中点击下载。")
+        }
+        let dir = ModelDownloadManager.packDirectory(for: pack)
+        switch pack.engine {
+        case .sherpaOnnxOffline:
+            guard let binary = findExecutable(named: ["sherpa-onnx-offline"]) else {
+                throw Failure("未检测到本地推理引擎 sherpa-onnx-offline。请将其放入 PATH 或应用 Helpers 目录，或切换为在线 ASR。")
+            }
+            let modelPath = dir.appendingPathComponent(pack.primaryModelFile).path
+            let tokensPath = dir.appendingPathComponent("tokens.txt").path
+            let args: [String]
+            if pack.id.contains("sensevoice") {
+                args = [
+                    "--tokens=\(tokensPath)",
+                    "--sense-voice-model=\(modelPath)",
+                    "--sense-voice-use-itn=true",
+                    "--sense-voice-language=auto",
+                    "--num-threads=4",
+                    wavURL.path
+                ]
+            } else {
+                args = [
+                    "--tokens=\(tokensPath)",
+                    "--paraformer=\(modelPath)",
+                    "--num-threads=4",
+                    wavURL.path
+                ]
+            }
+            let output = try await runProcess(binary: binary, args: args)
+            let cleaned = extractTranscript(from: output)
+            guard !cleaned.isEmpty else { throw Failure("本地 ASR 未识别出文字。") }
+            return cleaned
+
+        case .sherpaOnnxOnline:
+            guard let binary = findExecutable(named: ["sherpa-onnx"]) else {
+                throw Failure("未检测到本地推理引擎 sherpa-onnx。请将其放入 PATH 或应用 Helpers 目录，或切换为在线 ASR。")
+            }
+            let encoder = dir.appendingPathComponent("encoder.int8.onnx").path
+            let decoder = dir.appendingPathComponent("decoder.int8.onnx").path
+            let tokens = dir.appendingPathComponent("tokens.txt").path
+            let output = try await runProcess(binary: binary, args: [
+                "--tokens=\(tokens)",
+                "--encoder=\(encoder)",
+                "--decoder=\(decoder)",
+                "--num-threads=2",
+                wavURL.path
+            ])
+            let cleaned = extractTranscript(from: output)
+            guard !cleaned.isEmpty else { throw Failure("本地 ASR 未识别出文字。") }
+            return cleaned
+
+        case .transcribeCpp:
+            guard let binary = findExecutable(named: ["transcribe-cli", "transcribe-cpp"]) else {
+                throw Failure("未检测到本地推理引擎 transcribe-cli。请将其放入 PATH 或应用 Helpers 目录，或切换为在线 ASR。")
+            }
+            let modelPath = dir.appendingPathComponent(pack.primaryModelFile).path
+            let output = try await runProcess(binary: binary, args: ["-m", modelPath, "-f", wavURL.path])
+            let cleaned = extractTranscript(from: output)
+            guard !cleaned.isEmpty else { throw Failure("本地 ASR 未识别出文字。") }
+            return cleaned
+
+        case .llamaCpp:
+            throw Failure("所选模型不是语音识别模型。")
+        }
+    }
+
+    static func polish(
+        _ text: String,
+        pack: ModelPackSpec,
+        level: SayItRules.PolishLevel,
+        appName: String = ""
+    ) async throws -> String {
+        guard ModelDownloadManager.isInstalled(pack) else {
+            throw Failure("本地润色模型「\(pack.name)」尚未下载，请在设置中点击下载。")
+        }
+        guard let binary = findExecutable(named: ["llama-cli", "sayit-llm"]) else {
+            throw Failure("未检测到本地推理引擎 llama-cli / sayit-llm。请安装 llama.cpp 或切换为在线润色。")
+        }
+        let modelPath = ModelDownloadManager.primaryModelURL(for: pack).path
+        let threshold = SayItRules.chunkThreshold(forModelID: pack.id)
+        let chunks = SayItRules.splitIntoChunks(text, threshold: threshold)
+        var results: [String] = []
+        results.reserveCapacity(chunks.count)
+        for chunk in chunks {
+            try Task.checkCancellation()
+            let prompt = SayItRules.renderLocalPrompt(text: chunk, level: level, appName: appName)
+            let raw = try await runProcess(binary: binary, args: [
+                "-m", modelPath,
+                "-c", "8192",
+                "--temp", "0",
+                "--no-display-prompt",
+                "-p", prompt
+            ])
+            let cleaned = SayItRules.stripThinkAndIntentTag(raw)
+            results.append(cleaned.isEmpty ? chunk : cleaned)
+        }
+        return results.joined(separator: "")
+    }
+
+    private static func findExecutable(named names: [String]) -> String? {
+        let fm = FileManager.default
+        let helpersDir = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers").path
+        let searchDirs = [
+            helpersDir,
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin"
+        ]
+        for name in names {
+            for dir in searchDirs {
+                let candidate = (dir as NSString).appendingPathComponent(name)
+                if fm.isExecutableFile(atPath: candidate) { return candidate }
+            }
+        }
+        return nil
+    }
+
+    private static func extractTranscript(from raw: String) -> String {
+        let lines = raw
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        if let jsonLine = lines.last(where: { $0.hasPrefix("{") && $0.contains("\"text\"") }),
+           let data = jsonLine.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let text = obj["text"] as? String {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return lines.last ?? ""
+    }
+
+    private static func runProcess(binary: String, args: [String]) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: binary)
+                process.arguments = args
+                let stdout = Pipe()
+                let stderr = Pipe()
+                process.standardOutput = stdout
+                process.standardError = stderr
+                do {
+                    try process.run()
+                    process.waitUntilExit()
+                    let outData = stdout.fileHandleForReading.readDataToEndOfFile()
+                    let errData = stderr.fileHandleForReading.readDataToEndOfFile()
+                    guard process.terminationStatus == 0 else {
+                        let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        continuation.resume(throwing: Failure("本地模型运行失败（\(process.terminationStatus)）：\(String(errText.prefix(200)))"))
+                        return
+                    }
+                    continuation.resume(returning: String(data: outData, encoding: .utf8) ?? "")
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+}
