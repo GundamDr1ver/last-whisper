@@ -162,7 +162,7 @@ struct SettingsView: View {
     @ObservedObject var model: DictationModel
     @StateObject private var draft: SettingsDraft
     @StateObject private var downloader = ModelDownloadManager.shared
-    @State private var trusted = AXIsProcessTrusted()
+    @State private var permission = AccessibilityPermission.status()
     private let preview: Bool
 
     @MainActor
@@ -179,25 +179,36 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            // 保留现有权限申请区域
+            // 保留现有权限申请区域（兼容 macOS 27.3 系统与 App 保护覆盖）
             HStack {
                 Label(
-                    trusted ? "自动输入权限已授权" : "请授予自动输入权限",
-                    systemImage: trusted ? "checkmark.shield" : "exclamationmark.shield"
+                    permissionTitle,
+                    systemImage: permission == .allApplications ? "checkmark.shield" : "exclamationmark.shield"
                 )
                 Spacer()
-                Button("请求权限") {
-                    trusted = AXIsProcessTrustedWithOptions(
-                        [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-                    )
-                }
-                .disabled(trusted)
-                Button("系统设置") {
-                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+                if AccessibilityPermission.requiresManualApproval {
+                    Button(permission == .limited ? "管理权限" : "打开权限列表") {
+                        AccessibilityPermission.openSettings()
+                    }
+                    .disabled(permission == .allApplications)
+                } else {
+                    Button("请求权限") {
+                        AccessibilityPermission.request()
+                        permission = AccessibilityPermission.status()
+                    }
+                    .disabled(permission == .allApplications)
+                    Button("系统设置") {
+                        AccessibilityPermission.openSettings()
+                    }
                 }
             }
             .font(.caption)
             .frame(height: 30)
+            if AccessibilityPermission.requiresManualApproval, permission != .allApplications {
+                Text("请在系统设置中手动添加 speakeasy 并开启访问权限；若按 App 授权，请逐一允许需要使用听写的 App。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
@@ -243,7 +254,15 @@ struct SettingsView: View {
             await draft.loadKeys()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            trusted = AXIsProcessTrusted()
+            permission = AccessibilityPermission.status()
+        }
+    }
+
+    private var permissionTitle: String {
+        switch permission {
+        case .denied: return "请授予辅助功能权限"
+        case .limited: return "已授权部分 App"
+        case .allApplications: return "自动输入权限已授权"
         }
     }
 
