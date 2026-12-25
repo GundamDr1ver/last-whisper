@@ -158,7 +158,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let settings = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
-        let accessibilityItem = NSMenuItem(title: "授权辅助功能…", action: #selector(requestAccessibility), keyEquivalent: "")
+        let accessibilityTitle = AccessibilityPermission.requiresManualApproval ? "打开权限设置…" : "授权辅助功能…"
+        let accessibilityItem = NSMenuItem(title: accessibilityTitle, action: #selector(requestAccessibility), keyEquivalent: "")
         accessibilityItem.target = self
         menu.addItem(accessibilityItem)
         let logs = NSMenuItem(title: "打开日志文件夹", action: #selector(openLogs), keyEquivalent: "")
@@ -489,9 +490,11 @@ final class DictationModel: ObservableObject {
         guard microphone else { message = "请允许麦克风权限。"; needsAttention = true; phase = .idle; return }
         AppLog.shared.info("Microphone permission granted")
         do {
-            guard AXIsProcessTrusted() else { throw Failure("请先授予辅助功能权限。") }
             guard !IsSecureEventInputEnabled(), let front = NSWorkspace.shared.frontmostApplication,
                   front.processIdentifier != ProcessInfo.processInfo.processIdentifier else { throw Failure("请先点击目标文字框，再按 F13。") }
+            guard AccessibilityPermission.canControl(front) else {
+                throw Failure(AccessibilityPermission.deniedMessage(for: front))
+            }
             if settings.recognitionMode == .local {
                 if ModelDownloads.shared.removing.contains(settings.localModel) {
                     throw Failure("模型正在删除，请稍后重试。")
@@ -746,7 +749,7 @@ final class DictationModel: ObservableObject {
         }
         failRecording(CancellationError(), preserve: false)
     }
-    func requestAccessibility() { _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) }
+    func requestAccessibility() { AccessibilityPermission.request() }
     func runLocalRecognitionSmoke() async {
         var report: [String: Any] = [
             "noAPIRequests": true,

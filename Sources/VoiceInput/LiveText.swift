@@ -24,9 +24,11 @@ final class DictationDelivery {
 
     func capture() throws {
         end()
-        guard AXIsProcessTrusted() else { throw Failure("请先授予辅助功能权限。") }
         guard !IsSecureEventInputEnabled(), let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { throw Failure("请先点击目标文字框，再按 F13。") }
+        guard AccessibilityPermission.canControl(app) else {
+            throw Failure(AccessibilityPermission.deniedMessage(for: app))
+        }
         target = app
         appName = app.localizedName ?? app.bundleIdentifier ?? ""
         let application = AXUIElementCreateApplication(app.processIdentifier)
@@ -58,8 +60,12 @@ final class DictationDelivery {
     }
     func deliver(_ text: String) async throws {
         try Task.checkCancellation()
-        guard !changed, AXIsProcessTrusted(), !IsSecureEventInputEnabled(), let target, !target.isTerminated,
+        guard !changed, let target, !target.isTerminated,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier else { throw Failure("识别期间输入位置已改变，取消自动输入。") }
+        guard AccessibilityPermission.canControl(target) else {
+            throw Failure(AccessibilityPermission.deniedMessage(for: target))
+        }
+        guard !IsSecureEventInputEnabled() else { throw Failure("当前输入环境已锁定，取消自动输入。") }
         let application = AXUIElementCreateApplication(target.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.2)
         let current = focused(application)

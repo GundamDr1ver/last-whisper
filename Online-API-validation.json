@@ -1,9 +1,9 @@
 {
-  "version": "0.4.8",
+  "version": "0.4.9",
   "date": "2026-12-26",
   "automatedTests": {
-    "total": 52,
-    "passed": 51,
+    "total": 54,
+    "passed": 53,
     "skipped": 1,
     "failed": 0,
     "skippedTest": "Opt-in real-network model download integration test"

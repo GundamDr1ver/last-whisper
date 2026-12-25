@@ -1,6 +1,6 @@
 # speakeasy
 
-macOS 菜单栏语音输入工具。当前版本：**0.4.8**。
+macOS 菜单栏语音输入工具。当前版本：**0.4.9**。
 
 按 F13（或 F5）开始录音，再次按下停止。识别完成后，文本将直接输入到当前应用的光标位置。应用支持在线与本地语音识别，以及可选的在线润色；不保存听写记录，不收集遥测。
 
@@ -10,7 +10,7 @@ macOS 菜单栏语音输入工具。当前版本：**0.4.8**。
 
 - 录音期间显示音量悬浮条；长按 F13 或点击悬浮条可取消录音。
 - 设置窗口打开时显示 Dock 图标。关闭设置后应用继续驻留菜单栏；再次点击 Dock 图标可重新打开设置。
-- 首次使用需授予麦克风和辅助功能权限。使用临时签名升级后可能需要重新授权。
+- 首次使用需授予麦克风和辅助功能权限。macOS 27.3 起，需在“系统设置 → 隐私与安全性 → 系统与 App 保护覆盖”中手动添加 speakeasy 并授权；使用临时签名升级后可能需要重新授权。
 
 ## 语音识别
 
@@ -55,7 +55,7 @@ swift test
 open build/speakeasy.app
 ```
 
-原生运行时的来源与许可见 [AUDIOCPP-NOTICE.md](AUDIOCPP-NOTICE.md)、[WETEXT-NOTICE.md](WETEXT-NOTICE.md) 及 `Sources/VoiceInput/Resources/NativeLicenses`。版本变更见 [Release-notes-0.4.8.md](Release-notes-0.4.8.md)。
+原生运行时的来源与许可见 [AUDIOCPP-NOTICE.md](AUDIOCPP-NOTICE.md)、[WETEXT-NOTICE.md](WETEXT-NOTICE.md) 及 `Sources/VoiceInput/Resources/NativeLicenses`。版本变更见 [Release-notes-0.4.9.md](Release-notes-0.4.9.md)。
 
 ## 许可
 
