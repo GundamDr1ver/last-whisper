@@ -56,6 +56,9 @@ final class SayItIntegrationTests: XCTestCase {
 
         let cleaned = SayItRules.stripThinkAndIntentTag("<think>简短思考</think>\n<dictate>你好世界")
         XCTAssertEqual(cleaned, "你好世界")
+
+        let tailCleaned = SayItRules.stripThinkAndIntentTag("\n</think>\n<dictate>导出功能我导出的时候它好像卡住了 [end of text]\n")
+        XCTAssertEqual(tailCleaned, "导出功能我导出的时候它好像卡住了")
     }
 
     // MARK: - ModelCatalog Tests

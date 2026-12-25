@@ -1,6 +1,9 @@
 #!/bin/zsh
 set -euo pipefail
 cd "${0:A:h:h}"
+if [[ ! -x .helpers/transcribe/transcribe-cli || ! -x .helpers/sherpa/sherpa-onnx-offline ]]; then
+    ./Scripts/prepare-helpers.sh
+fi
 BUILD_DIR="${TMPDIR:-/private/tmp}/voiceinput-swift-build"
 export CLANG_MODULE_CACHE_PATH="$BUILD_DIR/clang-cache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$BUILD_DIR/module-cache"
@@ -9,6 +12,14 @@ APP_OUTPUT="$PWD/build/speakeasy.app"
 APP="$BUILD_DIR/speakeasy.app"
 mkdir -p "$APP/Contents/MacOS"
 cp "$BUILD_DIR/release/VoiceInput" "$APP/Contents/MacOS/VoiceInput"
+mkdir -p "$APP/Contents/Helpers"
+rm -rf "$APP/Contents/Helpers/transcribe" "$APP/Contents/Helpers/sherpa"
+cp -R "$PWD/.helpers/transcribe" "$APP/Contents/Helpers/transcribe"
+cp -R "$PWD/.helpers/sherpa" "$APP/Contents/Helpers/sherpa"
+find "$APP/Contents/Helpers" -type f \( -name "*.dylib" -o -perm +111 \) | while read -r helper_bin; do
+    xattr -c "$helper_bin" 2>/dev/null || true
+    codesign --force --sign - "$helper_bin"
+done
 mkdir -p "$APP/Contents/Resources"
 cp -R "$BUILD_DIR/release/VoiceInput_VoiceInput.bundle" "$APP/Contents/Resources/"
 ICONSET="$BUILD_DIR/AppIcon.iconset"

@@ -16,24 +16,15 @@ enum LocalInference {
             }
             let modelPath = dir.appendingPathComponent(pack.primaryModelFile).path
             let tokensPath = dir.appendingPathComponent("tokens.txt").path
-            let args: [String]
-            if pack.id.contains("sensevoice") {
-                args = [
-                    "--tokens=\(tokensPath)",
-                    "--sense-voice-model=\(modelPath)",
-                    "--sense-voice-use-itn=true",
-                    "--sense-voice-language=auto",
-                    "--num-threads=4",
-                    wavURL.path
-                ]
-            } else {
-                args = [
-                    "--tokens=\(tokensPath)",
-                    "--paraformer=\(modelPath)",
-                    "--num-threads=4",
-                    wavURL.path
-                ]
-            }
+            // Both SenseVoice Small and Fun-ASR-Nano CTC use OfflineSenseVoiceModelConfig in say-it.
+            let args = [
+                "--tokens=\(tokensPath)",
+                "--sense-voice-model=\(modelPath)",
+                "--sense-voice-use-itn=true",
+                "--sense-voice-language=auto",
+                "--num-threads=4",
+                wavURL.path
+            ]
             let output = try await runProcess(binary: binary, args: args)
             let cleaned = extractTranscript(from: output)
             guard !cleaned.isEmpty else { throw Failure("本地 ASR 未识别出文字。") }
@@ -81,8 +72,8 @@ enum LocalInference {
         guard ModelDownloadManager.isInstalled(pack) else {
             throw Failure("本地润色模型「\(pack.name)」尚未下载，请在设置中点击下载。")
         }
-        guard let binary = findExecutable(named: ["llama-cli", "sayit-llm"]) else {
-            throw Failure("未检测到本地推理引擎 llama-cli / sayit-llm。请安装 llama.cpp 或切换为在线润色。")
+        guard let binary = findExecutable(named: ["llama-completion", "llama-cli"]) else {
+            throw Failure("未检测到本地推理引擎 llama-completion。请执行 brew install llama.cpp 或切换为在线润色。")
         }
         let modelPath = ModelDownloadManager.primaryModelURL(for: pack).path
         let threshold = SayItRules.chunkThreshold(forModelID: pack.id)
@@ -95,7 +86,9 @@ enum LocalInference {
             let raw = try await runProcess(binary: binary, args: [
                 "-m", modelPath,
                 "-c", "8192",
+                "-n", "2048",
                 "--temp", "0",
+                "-no-cnv",
                 "--no-display-prompt",
                 "-p", prompt
             ])
@@ -107,9 +100,15 @@ enum LocalInference {
 
     private static func findExecutable(named names: [String]) -> String? {
         let fm = FileManager.default
-        let helpersDir = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers").path
+        let helpersRoot = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers").path
+        let cwdHelpers = (fm.currentDirectoryPath as NSString).appendingPathComponent(".helpers")
         let searchDirs = [
-            helpersDir,
+            (helpersRoot as NSString).appendingPathComponent("transcribe"),
+            (helpersRoot as NSString).appendingPathComponent("sherpa"),
+            (helpersRoot as NSString).appendingPathComponent("llama"),
+            helpersRoot,
+            (cwdHelpers as NSString).appendingPathComponent("transcribe"),
+            (cwdHelpers as NSString).appendingPathComponent("sherpa"),
             "/opt/homebrew/bin",
             "/usr/local/bin",
             "/usr/bin"

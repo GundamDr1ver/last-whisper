@@ -504,11 +504,19 @@ enum SayItRules {
         return prompt
     }
 
-    /// Strips `<think>...</think>` blocks and leading intent tag from local polish output.
+    /// Strips `<think>...</think>` blocks (including leading `...</think>` when `<think>` was in the prompt tail),
+    /// leading intent tags, and trailing llama.cpp markers (`[end of text]`, `<|im_end|>`) from local polish output.
     static func stripThinkAndIntentTag(_ raw: String) -> String {
         var text = raw
-        if let regex = try? NSRegularExpression(pattern: #"<think>[\s\S]*?</think>"#) {
+        if let regex = try? NSRegularExpression(pattern: #"<think>[\s\S]*?</think>|^\s*[\s\S]*?</think>\s*"#) {
             text = regex.stringByReplacingMatches(
+                in: text,
+                range: NSRange(text.startIndex..., in: text),
+                withTemplate: ""
+            )
+        }
+        if let endRegex = try? NSRegularExpression(pattern: #"\s*(?:\[end of text\]|<\|im_end\|>|<\|endoftext\|>)[\s\S]*$"#) {
+            text = endRegex.stringByReplacingMatches(
                 in: text,
                 range: NSRange(text.startIndex..., in: text),
                 withTemplate: ""

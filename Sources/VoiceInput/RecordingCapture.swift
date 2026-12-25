@@ -87,13 +87,21 @@ enum RecordingRecognition {
             guard let pack = settings.asrLocalPack else {
                 throw Failure("未选择有效的本地语音识别模型。")
             }
-            if let wavURL {
-                return try await LocalInference.transcribe(wavURL: wavURL, pack: pack)
+            let samplesForEngine: [Float]
+            switch pack.engine {
+            case .sherpaOnnxOffline:
+                // say-it rule (`pad_silence_for_sherpa`): 160 ms lead + 320 ms trail silence at 16 kHz.
+                samplesForEngine = [Float](repeating: 0, count: 2560) + speech + [Float](repeating: 0, count: 5120)
+            case .sherpaOnnxOnline:
+                // say-it rule: 400 ms trailing silence at 16 kHz before finishing stream.
+                samplesForEngine = speech + [Float](repeating: 0, count: 6400)
+            default:
+                samplesForEngine = speech
             }
             let tempURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("speakeasy-asr-\(UUID().uuidString).wav")
             defer { try? FileManager.default.removeItem(at: tempURL) }
-            try PCM16.wave(speech).write(to: tempURL)
+            try PCM16.wave(samplesForEngine).write(to: tempURL)
             return try await LocalInference.transcribe(wavURL: tempURL, pack: pack)
         case .online:
             return try await CloudClient.transcribe(speech, settings: settings, key: key, session: session)
