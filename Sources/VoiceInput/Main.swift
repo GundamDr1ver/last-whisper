@@ -76,6 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         registerHotKey()
         configureStatusItem()
+        Keychain.preload(accounts: [AppSettings.asrKeyAccount, AppSettings.polishKeyAccount])
         openSettings()
         observation = model.$phase.receive(on: RunLoop.main).sink { [weak self] phase in
             self?.updatePanel(phase)
@@ -107,11 +108,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.menu = menu
         statusItem = item
         statusMenu = menu
-        statusObservation = model.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                DispatchQueue.main.async { self?.updateStatusItem() }
-            }
+        statusObservation = Publishers.MergeMany(
+            model.$phase.map { _ in () }.eraseToAnyPublisher(),
+            model.$message.map { _ in () }.eraseToAnyPublisher(),
+            model.$needsAttention.map { _ in () }.eraseToAnyPublisher(),
+            model.$timingSummary.map { _ in () }.eraseToAnyPublisher()
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _ in
+            self?.updateStatusItem()
+        }
         updateStatusItem()
     }
 
@@ -291,7 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let context else { return OSStatus(eventNotHandledErr) }
                 let delegate = Unmanaged<AppDelegate>.fromOpaque(context).takeUnretainedValue()
                 let kind = GetEventKind(event)
-                Task { @MainActor in
+                MainActor.assumeIsolated {
                     if kind == UInt32(kEventHotKeyPressed) { delegate.model.hotKeyPressed() }
                     else if kind == UInt32(kEventHotKeyReleased) { delegate.model.hotKeyReleased() }
                 }
@@ -351,12 +357,19 @@ final class DictationModel: ObservableObject {
     @Published var needsAttention = false
     @Published var audioLevel: Double = 0
     @Published var timingSummary = ""
+    private struct PipelineOutcome: Sendable {
+        let text: String
+        let fallbackMessage: String?
+        let asrMs: Double
+        let polishMs: Double?
+    }
+
     private var startCue: AVAudioPlayer?
     private var stopCue: AVAudioPlayer?
     private let delivery = DictationDelivery()
     private var engine: AVAudioEngine?
     private var capture: RecordingCapture?
-    private var recognitionTask: Task<String, Error>?
+    private var pipelineTask: Task<PipelineOutcome, Error>?
     private var operationTask: Task<Void, Never>?
     private var holdTask: Task<Void, Never>?
     private var engineObserver: NSObjectProtocol?
@@ -380,6 +393,10 @@ final class DictationModel: ObservableObject {
             return
         }
         guard hotKey.pressedAt == nil else { return }
+        if phase == .recording {
+            // Refresh keep-alive sockets during the 70-130ms keyDown->keyUp window before stop().
+            CloudClient.prewarmEndpoints(for: settings)
+        }
         perform(hotKey.press(idle: phase == .idle, recording: recording, now: ProcessInfo.processInfo.systemUptime))
         holdTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(DictationHotKey.holdDuration)); try Task.checkCancellation() } catch { return }
@@ -395,8 +412,8 @@ final class DictationModel: ObservableObject {
     private func perform(_ action: DictationHotKey.Action) {
         switch action {
         case .none: break
-        case .start: operationTask = Task { await start() }
-        case .stop: operationTask = Task { await stop() }
+        case .start: operationTask = Task(priority: .userInitiated) { await start() }
+        case .stop: operationTask = beginStop()
         case .cancel: cancelRecording()
         }
     }
@@ -411,11 +428,14 @@ final class DictationModel: ObservableObject {
         guard phase == .idle else { return }
         wasCancelled = false
         needsAttention = false; text = ""; timingSummary = ""
-        resetAudioPlayers()
+        ensureAudioPlayers()
         message = "正在检查麦克风…"; phase = .preparing
         AppLog.shared.info("Start requested")
         let requestedAt = ProcessInfo.processInfo.systemUptime
         let id = UUID(); session = id; settings = .load()
+        // Pre-warm DNS/TCP/TLS/HTTP2 sockets & Keychain cache while user is preparing and speaking.
+        CloudClient.prewarmEndpoints(for: settings)
+        Keychain.preload(accounts: [AppSettings.asrKeyAccount, AppSettings.polishKeyAccount])
         let microphone: Bool
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: microphone = true
@@ -448,17 +468,12 @@ final class DictationModel: ObservableObject {
                 "Audio format sampleRate=\(format.sampleRate) channels=\(format.channelCount) commonFormat=\(format.commonFormat.rawValue)"
             )
             guard format.sampleRate > 0, format.channelCount > 0 else { throw Failure("没有可用的麦克风。") }
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("VoiceInput-" + id.uuidString)
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let capture: RecordingCapture
-            do {
-                capture = try RecordingCapture(format: format, url: directory.appendingPathComponent("recording.wav")) { [weak self] error in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.session == id, self.phase == .recording else { return }
-                        self.failRecording(error)
-                    }
+            let capture = try RecordingCapture(format: format) { [weak self] error in
+                Task { @MainActor [weak self] in
+                    guard let self, self.session == id, self.phase == .recording else { return }
+                    self.failRecording(error)
                 }
-            } catch { try? FileManager.default.removeItem(at: directory); throw error }
+            }
             self.capture = capture
             let timing = CaptureStartTiming(requestedAt: requestedAt)
             input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
@@ -507,46 +522,54 @@ final class DictationModel: ObservableObject {
         }
     }
     func stop() async {
-        guard phase == .recording, let capture else { return }
+        await beginStop()?.value
+    }
+
+    /// Synchronously freezes audio and launches the ASR -> Rules -> Polish pipeline
+    /// before tearing down the audio engine or running Accessibility IPC.
+    @discardableResult
+    private func beginStop() -> Task<Void, Never>? {
+        guard phase == .recording, let capture else { return nil }
+        let stopStartedAt = ProcessInfo.processInfo.systemUptime
         phase = .processing
         AppLog.shared.info("Stop requested")
-        stopEngine()
-        capture.finish()
-        if startCue?.isPlaying == true { startCue?.stop() }; stopCue?.volume = RecordingCue.playbackVolume; stopCue?.play(); audioLevel = 0
-        let id = session; let started = Date(); let choice = settings
-        let timeout = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(180)) } catch { return }
-            guard let self, self.session == id, self.phase == .processing else { return }
-            AppLog.shared.error("Recognition timeout")
-            self.failRecording(Failure("识别超时，请检查模型或网络后重试。"))
-        }
-        defer {
-            timeout.cancel()
-            if session == id { recognitionTask = nil; operationTask = nil; cleanup(); delivery.end(); phase = .idle }
-            AppLog.shared.info("Processing finished phase=\(phase)")
-        }
-        do {
-            try delivery.capture()
-            let activeAppName = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
-            message = "正在识别…"
-            let task = Task.detached {
-                let samples = try AudioSamples.load(capture.url)
-                let key = Keychain.read(account: AppSettings.asrKeyAccount)
-                return try await RecordingRecognition.transcribe(samples, wavURL: capture.url, settings: choice, key: key)
+
+        // 1. Freeze in-memory 16 kHz audio immediately (O(1), zero disk I/O).
+        let samples = capture.finishAndTakeSamples()
+        self.capture = nil
+        let id = session
+        let choice = settings
+        let activeAppName = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+
+        // 2. Launch ASR -> Local Rules -> Polish immediately on a high-priority background task
+        // with zero MainActor round-trip between ASR completion and Polish request launch.
+        let task = Task.detached(priority: .userInitiated) { [weak self] () throws -> PipelineOutcome in
+            if choice.polishEnabled && choice.polishMode == .online {
+                // Keep the Polish endpoint socket hot in parallel while ASR runs.
+                CloudClient.prewarmEndpoints(for: choice, includeASR: false, includePolish: true)
             }
-            recognitionTask = task
-            let raw = try await task.value
-            guard session == id else { return }
+
+            let asrStart = ProcessInfo.processInfo.systemUptime
+            let asrKey = choice.asrMode == .online ? Keychain.read(account: AppSettings.asrKeyAccount) : ""
+            let raw = try await RecordingRecognition.transcribe(samples, settings: choice, key: asrKey)
+            let asrMs = (ProcessInfo.processInfo.systemUptime - asrStart) * 1000
+            try Task.checkCancellation()
+
             let cleaned = SayItRules.applyLocalRules(raw)
             guard !cleaned.isEmpty else {
-                needsAttention = true
-                message = "未检测到有效语音，未输入文字。"
-                return
+                return PipelineOutcome(text: "", fallbackMessage: nil, asrMs: asrMs, polishMs: nil)
             }
+
             var finalText = cleaned
             var polishFallbackMessage: String?
+            var polishMs: Double?
+
             if choice.polishEnabled {
-                message = "正在润色…"
+                Task { @MainActor [weak self] in
+                    guard let self, self.session == id, self.phase == .processing else { return }
+                    self.message = "正在润色…"
+                }
+                let polishStart = ProcessInfo.processInfo.systemUptime
                 do {
                     switch choice.polishMode {
                     case .local:
@@ -570,27 +593,102 @@ final class DictationModel: ObservableObject {
                     }
                     finalText = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
                     if finalText.isEmpty { finalText = cleaned }
+                    polishMs = (ProcessInfo.processInfo.systemUptime - polishStart) * 1000
                 } catch is CancellationError {
-                    return
+                    throw CancellationError()
                 } catch {
                     // say-it rule: fail_with_raw_fallback — never drop dictation on polish failure.
                     AppLog.shared.error("Polish failed, falling back to cleaned ASR text: \(error.localizedDescription)")
                     finalText = cleaned
                     polishFallbackMessage = "润色失败，已回退原文"
+                    polishMs = (ProcessInfo.processInfo.systemUptime - polishStart) * 1000
                 }
             }
-            text = finalText
-            guard session == id else { return }
-            try await delivery.deliver(text)
-            guard session == id else { return }
-            timingSummary += String(format: " · 处理 %.2f 秒", Date().timeIntervalSince(started))
-            message = polishFallbackMessage ?? "已输入"
-            AppLog.shared.info("Recognition delivered")
+            return PipelineOutcome(
+                text: finalText,
+                fallbackMessage: polishFallbackMessage,
+                asrMs: asrMs,
+                polishMs: polishMs
+            )
+        }
+        pipelineTask = task
+
+        // 3. While ASR is already in flight over the network, capture target focus + clipboard first,
+        // then play stop cue and tear down AVAudioEngine off the critical path.
+        audioLevel = 0
+        message = "正在识别…"
+        var captureError: Error?
+        do {
+            try delivery.capture()
+            delivery.prepareClipboardSnapshot()
         } catch {
-            guard session == id else { return }
-            recognitionTask?.cancel(); needsAttention = true; message = error.localizedDescription
-            AppLog.shared.error("Recognition failed: \(error.localizedDescription)")
-            preserveResult()
+            captureError = error
+        }
+        stopEngineAsync()
+        if startCue?.isPlaying == true { startCue?.stop() }
+        stopCue?.volume = RecordingCue.playbackVolume
+        stopCue?.play()
+
+        return Task(priority: .userInitiated) { @MainActor [weak self] in
+            guard let self else { return }
+            let timeout = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(180)) } catch { return }
+                guard let self, self.session == id, self.phase == .processing else { return }
+                AppLog.shared.error("Recognition timeout")
+                self.failRecording(Failure("识别超时，请检查模型或网络后重试。"))
+            }
+            defer {
+                timeout.cancel()
+                if self.session == id {
+                    self.pipelineTask = nil
+                    self.operationTask = nil
+                    self.cleanup()
+                    self.delivery.end()
+                    self.phase = .idle
+                }
+                AppLog.shared.info("Processing finished phase=\(self.phase)")
+            }
+            do {
+                if let captureError {
+                    task.cancel()
+                    throw captureError
+                }
+                let outcome = try await task.value
+                guard self.session == id else { return }
+                guard !outcome.text.isEmpty else {
+                    self.needsAttention = true
+                    self.message = "未检测到有效语音，未输入文字。"
+                    return
+                }
+                let deliverStart = ProcessInfo.processInfo.systemUptime
+                do {
+                    try await self.delivery.deliver(outcome.text)
+                } catch {
+                    self.text = outcome.text
+                    throw error
+                }
+                guard self.session == id else { return }
+                let deliverMs = (ProcessInfo.processInfo.systemUptime - deliverStart) * 1000
+                let totalSeconds = ProcessInfo.processInfo.systemUptime - stopStartedAt
+                self.text = outcome.text
+                var breakdown = String(format: "识别 %.0fms", outcome.asrMs)
+                if let polishMs = outcome.polishMs {
+                    breakdown += String(format: " · 润色 %.0fms", polishMs)
+                }
+                breakdown += String(format: " · 输入 %.0fms · 共 %.2fs", deliverMs, totalSeconds)
+                self.timingSummary = breakdown
+                self.message = outcome.fallbackMessage ?? "已输入"
+                AppLog.shared.info("Recognition delivered \(breakdown)")
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.session == id else { return }
+                self.pipelineTask?.cancel()
+                self.needsAttention = true
+                self.message = error.localizedDescription
+                AppLog.shared.error("Recognition failed: \(error.localizedDescription)")
+                self.preserveResult()
+            }
         }
     }
     private func preserveResult() {
@@ -617,6 +715,26 @@ final class DictationModel: ObservableObject {
             tapInstalled = false
         }
         self.engine = nil
+    }
+    private func stopEngineAsync() {
+        guard let engine else {
+            tapInstalled = false
+            return
+        }
+        let hadTap = tapInstalled
+        tapInstalled = false
+        self.engine = nil
+        AppLog.shared.info("Stopping audio engine async tapInstalled=\(hadTap)")
+        DispatchQueue.global(qos: .userInitiated).async {
+            engine.stop()
+            if hadTap {
+                engine.inputNode.removeTap(onBus: 0)
+            }
+        }
+    }
+    private func ensureAudioPlayers() {
+        if startCue == nil { startCue = RecordingCue.start.sound }
+        if stopCue == nil { stopCue = RecordingCue.stop.sound }
     }
     func prepareForSleep() {
         holdTask?.cancel()
@@ -660,7 +778,7 @@ final class DictationModel: ObservableObject {
         }
         holdTask?.cancel(); holdTask = nil; hotKey.suppressRelease()
         operationTask?.cancel(); operationTask = nil
-        session = UUID(); recognitionTask?.cancel(); recognitionTask = nil
+        session = UUID(); pipelineTask?.cancel(); pipelineTask = nil
         stopEngine()
         startCue?.stop(); stopCue?.stop(); cleanup(); audioLevel = 0; needsAttention = true; message = error.localizedDescription
         delivery.end(); phase = .idle; if preserve { preserveResult() }

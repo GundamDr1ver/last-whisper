@@ -83,10 +83,12 @@ enum LocalInference {
         for chunk in chunks {
             try Task.checkCancellation()
             let prompt = SayItRules.renderLocalPrompt(text: chunk, level: level, appName: appName)
+            let maxPredict = min(2048, max(512, chunk.count * 4 + 512))
+            let ctxSize = min(8192, max(1536, prompt.utf8.count + maxPredict + 256))
             let raw = try await runProcess(binary: binary, args: [
                 "-m", modelPath,
-                "-c", "8192",
-                "-n", "2048",
+                "-c", "\(ctxSize)",
+                "-n", "\(maxPredict)",
                 "--temp", "0",
                 "-no-cnv",
                 "--no-display-prompt",
@@ -98,8 +100,29 @@ enum LocalInference {
         return results.joined(separator: "")
     }
 
+    private final class ExecutableCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [String: String] = [:]
+        func get(_ key: String) -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return cache[key]
+        }
+        func set(_ key: String, _ value: String) {
+            lock.lock()
+            cache[key] = value
+            lock.unlock()
+        }
+    }
+
+    private static let executableCache = ExecutableCache()
+
     private static func findExecutable(named names: [String]) -> String? {
         let fm = FileManager.default
+        let cacheKey = names.joined(separator: "|")
+        if let cached = executableCache.get(cacheKey), fm.isExecutableFile(atPath: cached) {
+            return cached
+        }
         let helpersRoot = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers").path
         let cwdHelpers = (fm.currentDirectoryPath as NSString).appendingPathComponent(".helpers")
         let searchDirs = [
@@ -116,7 +139,10 @@ enum LocalInference {
         for name in names {
             for dir in searchDirs {
                 let candidate = (dir as NSString).appendingPathComponent(name)
-                if fm.isExecutableFile(atPath: candidate) { return candidate }
+                if fm.isExecutableFile(atPath: candidate) {
+                    executableCache.set(cacheKey, candidate)
+                    return candidate
+                }
             }
         }
         return nil
@@ -137,29 +163,85 @@ enum LocalInference {
     }
 
     private static func runProcess(binary: String, args: [String]) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: binary)
-                process.arguments = args
-                let stdout = Pipe()
-                let stderr = Pipe()
-                process.standardOutput = stdout
-                process.standardError = stderr
-                do {
-                    try process.run()
-                    process.waitUntilExit()
-                    let outData = stdout.fileHandleForReading.readDataToEndOfFile()
-                    let errData = stderr.fileHandleForReading.readDataToEndOfFile()
-                    guard process.terminationStatus == 0 else {
-                        let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        continuation.resume(throwing: Failure("本地模型运行失败（\(process.terminationStatus)）：\(String(errText.prefix(200)))"))
+        let box = ProcessBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: binary)
+                    process.arguments = args
+                    let stdout = Pipe()
+                    let stderr = Pipe()
+                    process.standardOutput = stdout
+                    process.standardError = stderr
+                    if !box.set(process) {
+                        continuation.resume(throwing: CancellationError())
                         return
                     }
-                    continuation.resume(returning: String(data: outData, encoding: .utf8) ?? "")
-                } catch {
-                    continuation.resume(throwing: error)
+                    do {
+                        try process.run()
+                        // Drain stdout and stderr concurrently to avoid 64 KB pipe stalls.
+                        let group = DispatchGroup()
+                        var outData = Data()
+                        var errData = Data()
+                        group.enter()
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            outData = stdout.fileHandleForReading.readDataToEndOfFile()
+                            group.leave()
+                        }
+                        group.enter()
+                        DispatchQueue.global(qos: .utility).async {
+                            errData = stderr.fileHandleForReading.readDataToEndOfFile()
+                            group.leave()
+                        }
+                        process.waitUntilExit()
+                        group.wait()
+                        if box.isCancelled {
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
+                        guard process.terminationStatus == 0 else {
+                            let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            continuation.resume(throwing: Failure("本地模型运行失败（\(process.terminationStatus)）：\(String(errText.prefix(200)))"))
+                            return
+                        }
+                        continuation.resume(returning: String(data: outData, encoding: .utf8) ?? "")
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+
+    private final class ProcessBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var cancelled = false
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func set(_ process: Process) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelled { return false }
+            self.process = process
+            return true
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let running = process
+            lock.unlock()
+            if let running, running.isRunning {
+                running.terminate()
             }
         }
     }

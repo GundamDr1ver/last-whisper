@@ -6,15 +6,35 @@ import Foundation
 enum CloudClient {
     static let asrTimeout: TimeInterval = 120
     static let polishTimeout: TimeInterval = 45
+    static var sharedSession: URLSession { PersistentHTTPTransport.shared.session }
+
+    /// Proactively warms DNS + TCP + TLS + HTTP/2 connections for configured online endpoints.
+    static func prewarmEndpoints(
+        for settings: AppSettings,
+        includeASR: Bool = true,
+        includePolish: Bool = true,
+        force: Bool = false
+    ) {
+        if includeASR, settings.asrMode == .online, let url = try? settings.validatedASRURL() {
+            PersistentHTTPTransport.shared.prewarm(url: url, force: force)
+        }
+        if includePolish, settings.polishEnabled, settings.polishMode == .online,
+           let url = try? settings.validatedPolishURL() {
+            PersistentHTTPTransport.shared.prewarm(url: url, force: force)
+        }
+    }
 
     // MARK: - ASR
 
     static func makeASRRequest(samples: [Float], settings: AppSettings, key: String) throws -> URLRequest {
+        try makeASRRequest(wave: PCM16.wave(samples), settings: settings, key: key)
+    }
+
+    static func makeASRRequest(wave: Data, settings: AppSettings, key: String) throws -> URLRequest {
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
         let url = try settings.validatedASRURL()
         let extra = try AppSettings.parseExtraParams(settings.asrExtraParams, label: "ASR")
         let model = settings.asrModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        let wave = PCM16.wave(samples)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -25,7 +45,7 @@ enum CloudClient {
             try applyBearerAuth(&request, key: key, url: url, label: "ASR")
             let boundary = UUID().uuidString
             request.setValue("multipart/form-data; boundary=" + boundary, forHTTPHeaderField: "Content-Type")
-            var body = Data()
+            var body = Data(capacity: wave.count + 512)
             func appendField(_ name: String, _ value: String) {
                 body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8))
             }
@@ -34,7 +54,7 @@ enum CloudClient {
                 if k == "model" || k == "file" { continue }
                 if let str = v as? String {
                     appendField(k, str)
-                } else if let data = try? JSONSerialization.data(withJSONObject: v, options: [.fragmentsAllowed]),
+                } else if let data = try? JSONSerialization.data(withJSONObject: v, options: [.fragmentsAllowed, .withoutEscapingSlashes]),
                           let str = String(data: data, encoding: .utf8) {
                     appendField(k, str)
                 }
@@ -59,7 +79,7 @@ enum CloudClient {
                 ]]
             ]
             mergeExtra(&body, extra)
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
 
         case .anthropic:
             try applyAnthropicAuth(&request, key: key, label: "ASR")
@@ -67,6 +87,7 @@ enum CloudClient {
             var body: [String: Any] = [
                 "model": model,
                 "max_tokens": 2048,
+                "stream": true,
                 "messages": [[
                     "role": "user",
                     "content": [
@@ -86,7 +107,7 @@ enum CloudClient {
                 ]]
             ]
             mergeExtra(&body, extra)
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
 
         case .gemini:
             try applyGeminiAuth(&request, key: key, label: "ASR")
@@ -107,7 +128,7 @@ enum CloudClient {
                 ]]
             ]
             mergeExtra(&body, extra)
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
         }
         return request
     }
@@ -116,9 +137,18 @@ enum CloudClient {
         _ samples: [Float],
         settings: AppSettings,
         key: String,
-        session: URLSession = .shared
+        session: URLSession = CloudClient.sharedSession
     ) async throws -> String {
-        let request = try makeASRRequest(samples: samples, settings: settings, key: key)
+        try await transcribe(wave: PCM16.wave(samples), settings: settings, key: key, session: session)
+    }
+
+    static func transcribe(
+        wave: Data,
+        settings: AppSettings,
+        key: String,
+        session: URLSession = CloudClient.sharedSession
+    ) async throws -> String {
+        let request = try makeASRRequest(wave: wave, settings: settings, key: key)
         switch settings.asrAPIFormat {
         case .openaiAudio:
             let data = try await checked(request, session: session)
@@ -129,11 +159,8 @@ enum CloudClient {
                 return trimmed
             }
             return try openAIChatText(data)
-        case .openaiChat:
+        case .openaiChat, .anthropic:
             return try await StreamingAPI.chatText(request: request, session: session, totalTimeout: .seconds(120))
-        case .anthropic:
-            let data = try await checked(request, session: session)
-            return try anthropicText(data)
         case .gemini:
             let data = try await checked(request, session: session)
             return try geminiText(data)
@@ -177,20 +204,21 @@ enum CloudClient {
                 ]
             ]
             mergeExtra(&body, extra)
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
 
         case .anthropic:
             try applyAnthropicAuth(&request, key: key, label: "润色")
             var body: [String: Any] = [
                 "model": model,
                 "max_tokens": 2048,
+                "stream": true,
                 "system": systemPrompt,
                 "messages": [
                     ["role": "user", "content": userPrompt]
                 ]
             ]
             mergeExtra(&body, extra)
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
 
         case .gemini:
             try applyGeminiAuth(&request, key: key, label: "润色")
@@ -201,7 +229,7 @@ enum CloudClient {
                 ]
             ]
             mergeExtra(&body, extra)
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
         }
         return request
     }
@@ -211,15 +239,12 @@ enum CloudClient {
         settings: AppSettings,
         key: String,
         appName: String = "",
-        session: URLSession = .shared
+        session: URLSession = CloudClient.sharedSession
     ) async throws -> String {
         let request = try makePolishRequest(text: text, settings: settings, key: key, appName: appName)
         switch settings.polishAPIFormat {
-        case .openaiChat, .openaiAudio:
+        case .openaiChat, .openaiAudio, .anthropic:
             return try await StreamingAPI.chatText(request: request, session: session, totalTimeout: .seconds(45))
-        case .anthropic:
-            let data = try await checked(request, session: session)
-            return try anthropicText(data)
         case .gemini:
             let data = try await checked(request, session: session)
             return try geminiText(data)
@@ -259,8 +284,13 @@ enum CloudClient {
         request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
     }
 
-    static func checked(_ request: URLRequest, session: URLSession = .shared) async throws -> Data {
-        let (data, response) = try await session.data(for: request)
+    static func checked(_ request: URLRequest, session: URLSession = CloudClient.sharedSession) async throws -> Data {
+        let (data, response): (Data, URLResponse)
+        if session === PersistentHTTPTransport.shared.session {
+            (data, response) = try await PersistentHTTPTransport.shared.data(for: request)
+        } else {
+            (data, response) = try await session.data(for: request)
+        }
         try validate(response)
         return data
     }

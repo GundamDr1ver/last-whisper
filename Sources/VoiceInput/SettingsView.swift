@@ -92,6 +92,7 @@ final class SettingsDraft: ObservableObject {
 
         selection.save(defaults)
         savedSelection = selection
+        CloudClient.prewarmEndpoints(for: selection, force: true)
         status = "设置已保存，下次录音生效。"
         AppLog.shared.info("Settings saved asrMode=\(selection.asrMode.rawValue) polishMode=\(selection.polishMode.rawValue) polishEnabled=\(selection.polishEnabled)")
     }
