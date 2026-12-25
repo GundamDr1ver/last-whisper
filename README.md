@@ -1,62 +1,60 @@
 # speakeasy
 
-macOS 菜单栏语音输入工具。当前版本：**0.4.9**。
+极致精简的 macOS 菜单栏语音输入工具。按 F13（F5 映射）开始录音，再按一次停止；录音结束后执行语音识别与润色，并直接向当前光标位置输入一次。
 
-按 F13（或 F5）开始录音，再次按下停止。识别完成后，文本将直接输入到当前应用的光标位置。应用支持在线与本地语音识别，以及可选的在线润色；不保存听写记录，不收集遥测。
+内部文本清理规则、场景识别、整理程度、提示词模板及本地模型清单均移植自 [say-it](https://github.com/henjicc/say-it)，仅保留**语音识别（ASR）**和**润色（Polish）**核心功能。
 
-## 使用
+## 主要功能
 
-从菜单栏打开“设置…”，选择识别方式并保存，然后返回目标应用开始听写。
+- **语音识别模型（独立切换本地 / 在线）**
+  - **本地**：直接使用 `say-it` 官方模型清单，支持按需选择下载、断点续传、SHA256 校验与删除：
+    - `SenseVoice Small 多语种 INT8`（sherpa-onnx）
+    - `Paraformer Online 中英双语 INT8`（sherpa-onnx）
+    - `Fun-ASR-Nano CTC INT8（无标点）`（sherpa-onnx）
+    - `Qwen3-ASR-0.6B` / `Qwen3-ASR-1.7B`（Q5_K_M，transcribe.cpp）
+    - `Cohere Transcribe 2 Nano`（Q8_0）/ `Cohere Transcribe 2`（Q5_K_M，transcribe.cpp）
+  - **在线**：不预设厂商，手动填写接口地址、模型名称、API 密钥及可选 JSON 其他参数，按模型类型区分调用：
+    - `OpenAI 兼容 (Chat Completions)`（`input_audio` + SSE 流式）
+    - `OpenAI Audio (Transcriptions)`（`multipart/form-data`）
+    - `Anthropic (Messages)`（`x-api-key` + `anthropic-version`）
+    - `Gemini (generateContent)`（`x-goog-api-key` + `inlineData`）
 
-- 录音期间显示音量悬浮条；长按 F13 或点击悬浮条可取消录音。
-- 设置窗口打开时显示 Dock 图标。关闭设置后应用继续驻留菜单栏；再次点击 Dock 图标可重新打开设置。
-- 首次使用需授予麦克风和辅助功能权限。macOS 27.3 起，需在“系统设置 → 隐私与安全性 → 系统与 App 保护覆盖”中手动添加 speakeasy 并授权；使用临时签名升级后可能需要重新授权。
+- **润色模型（独立切换本地 / 在线，可开关）**
+  - 支持 `say-it` 的**整理程度**（`轻` / `中` / `高`）、**场景感知**（`AI 对话` / `代码编辑器` / `终端` / `聊天` / `写作` / `浏览器` / `通用`）与 4 套内置模板（`场景感知润色` / `通用润色` / `精简表达` / `正式表达`）。
+  - **本地**：直接使用 `say-it` 的 `SayIt-Polish v2.2` 模型清单，可按需选择下载：
+    - `SayIt-Polish 1.7B（轻量）`（Q5_K_M）
+    - `SayIt-Polish 4B（均衡）`（Q4_K_M）
+    - `SayIt-Polish 9B（旗舰）`（Q4_K_M）
+  - **在线**：不预设厂商，支持 `OpenAI 兼容`、`Anthropic`、`Gemini` 三种请求格式及可选 JSON 其他参数。
+  - 润色失败或超时时自动回退至清理后的 ASR 原文，避免丢失语音内容。
 
-## 语音识别
+- **本地后处理规则**
+  - 严格对齐 `say-it` `localRulesEngine.ts` 与 `shared/builtin-punctuation-rule.json`：去除中英文语气词、口吃重复、句首口头禅、多余空格与句首标点，合并连续标点，中英文之间自动加空格。
+  - 不再依赖 WeTextProcessing / C++ / CMake。
 
-### 在线识别
+- **录音、权限与交互**
+  - 保留原有辅助功能与麦克风权限申请流程、F13 短按开始/停止、长按或点击悬浮条取消。
+  - 停止后检测输入位置是否变化，变化时取消自动粘贴并保留文字到剪贴板；粘贴后自动恢复原剪贴板。
+  - 所有 API 密钥均保存在系统钥匙串（服务名 `local.voiceinput.api`），诊断日志仅记录错误行：`~/.speakeasy/logs/speakeasy.log`。
 
-默认使用 MiMo ASR：`https://api.xiaomimimo.com/v1/chat/completions`，模型 `mimo-v2.5-asr`。也可选择千问 ASR 预设；接口地址和模型名称均可修改。
+## 本地推理引擎说明
 
-支持 OpenAI 兼容的 Chat Completions（SSE）及 Audio Transcriptions 接口，每次听写上传一段完整音频。
+本地模型下载目录为 `~/Library/Application Support/speakeasy/models/`。运行本地模型时，应用会在 `Contents/Helpers/` 或 `PATH`（`/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`）中查找对应二进制：
 
-### 本地识别
+- `sherpa-onnx-offline` / `sherpa-onnx`（ONNX 语音模型）
+- `transcribe-cli` / `transcribe-cpp`（Qwen3-ASR / Cohere Transcribe 2）
+- `llama-cli` / `sayit-llm`（SayIt-Polish GGUF）
 
-在设置中切换为“本地”并下载所需模型：
+未检测到对应本地引擎时，界面会提示具体缺失的程序，也可随时切换为在线模式。
 
-| 模型 | 大小 | 推理运行时 |
-| --- | ---: | --- |
-| Qwen3-ASR 1.7B Q8（默认） | 2.47 GB | audio.cpp |
-| VibeVoice 1.5B | 3.34 GB | audio.cpp |
-| Whisper Large v3 Turbo Q8 | 874 MB | whisper.cpp |
+## 构建与测试
 
-模型默认保存在 `~/Library/Application Support/VoiceInput/Models`。下载及安装前会校验大小与 SHA-256，支持取消、重试和删除。
-
-### 在线润色
-
-在线润色默认关闭，仅使用在线 API。支持 OpenAI 兼容 Chat Completions、Anthropic Messages 和 Gemini generateContent 三种标准；默认选中 OpenAI 兼容标准，并填入小米 `mimo-v2.6-flash` 的地址、模型和参数。接口地址、模型及附加 JSON 参数均可修改，切换标准会填入对应默认值。
-
-润色使用随附的提示词，填入应用名称、场景分类、窗口标题和识别文本。应用名称与场景来自前台应用；窗口标题通过 macOS 辅助功能读取当前聚焦窗口。润色失败、超时或输出不完整时，回退到经过本地数字规则处理的 ASR 原文。
-
-API 密钥仅在保存设置后写入系统钥匙串（服务名 `local.voiceinput.api`）。在线识别与在线润色的密钥分别保存。
-
-## 构建
-
-需要 Apple Silicon、macOS 15+、Xcode 工具链、CMake 和 Git。
+需要 Apple Silicon、macOS 15+、Swift 6 / Xcode 工具链（不再需要 Python 或 CMake）。
 
 ```sh
 git clone https://github.com/GundamDr1ver/last-whisper.git
 cd last-whisper
-./Scripts/build-native.sh
-./Scripts/build-whisper.sh
-./Scripts/build-text-normalizer.sh
-./Scripts/build-app.sh
 swift test
-open build/speakeasy.app
+./Scripts/build-app.sh
+open 'build/speakeasy.app'
 ```
-
-原生运行时的来源与许可见 [AUDIOCPP-NOTICE.md](AUDIOCPP-NOTICE.md)、[WETEXT-NOTICE.md](WETEXT-NOTICE.md) 及 `Sources/VoiceInput/Resources/NativeLicenses`。版本变更见 [Release-notes-0.4.9.md](Release-notes-0.4.9.md)。
-
-## 许可
-
-本项目及所依赖的第三方组件遵循仓库中的相应许可证。在线识别与在线润色服务的使用受各服务商条款约束。

@@ -1,28 +1,24 @@
 #!/bin/zsh
 set -euo pipefail
 cd "${0:A:h:h}"
-[[ -f .native/libaudiocpp.dylib ]] || ./Scripts/build-native.sh
-[[ -x .native/whisper-cli ]] || ./Scripts/build-whisper.sh
-[[ -f .native/libwetext_processor_c.dylib ]] || ./Scripts/build-text-normalizer.sh
+if [[ ! -x .helpers/transcribe/transcribe-cli || ! -x .helpers/sherpa/sherpa-onnx-offline ]]; then
+    ./Scripts/prepare-helpers.sh
+fi
 BUILD_DIR="${TMPDIR:-/private/tmp}/voiceinput-swift-build"
 export CLANG_MODULE_CACHE_PATH="$BUILD_DIR/clang-cache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$BUILD_DIR/module-cache"
 swift build "$@" -c release --cache-path "$BUILD_DIR/package-cache" --scratch-path "$BUILD_DIR"
 APP_OUTPUT="$PWD/build/speakeasy.app"
 APP="$BUILD_DIR/speakeasy.app"
-rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 cp "$BUILD_DIR/release/VoiceInput" "$APP/Contents/MacOS/VoiceInput"
-cp .native/whisper-cli "$APP/Contents/MacOS/whisper-cli"
-xattr -c "$APP/Contents/MacOS/whisper-cli"
-codesign --force --sign - "$APP/Contents/MacOS/whisper-cli"
-mkdir -p "$APP/Contents/Frameworks"
-cp "$PWD/.native/"*.dylib "$APP/Contents/Frameworks/"
-install_name_tool -delete_rpath "$PWD/.native" "$APP/Contents/MacOS/VoiceInput"
-install_name_tool -add_rpath '@executable_path/../Frameworks' "$APP/Contents/MacOS/VoiceInput"
-for voiceinput_library in "$APP/Contents/Frameworks/"*.dylib; do
-    xattr -c "$voiceinput_library"
-    codesign --force --sign - "$voiceinput_library"
+mkdir -p "$APP/Contents/Helpers"
+rm -rf "$APP/Contents/Helpers/transcribe" "$APP/Contents/Helpers/sherpa"
+cp -R "$PWD/.helpers/transcribe" "$APP/Contents/Helpers/transcribe"
+cp -R "$PWD/.helpers/sherpa" "$APP/Contents/Helpers/sherpa"
+find "$APP/Contents/Helpers" -type f \( -name "*.dylib" -o -perm +111 \) | while read -r helper_bin; do
+    xattr -c "$helper_bin" 2>/dev/null || true
+    codesign --force --sign - "$helper_bin"
 done
 mkdir -p "$APP/Contents/Resources"
 cp -R "$BUILD_DIR/release/VoiceInput_VoiceInput.bundle" "$APP/Contents/Resources/"
@@ -44,9 +40,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleDisplayName</key><string>speakeasy</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.4.9</string>
-<key>CFBundleVersion</key><string>23</string>
-<key>LSUIElement</key><true/>
+<key>CFBundleShortVersionString</key><string>0.4.6</string>
+<key>CFBundleVersion</key><string>20</string>
+<key>LSUIElement</key><false/>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSMicrophoneUsageDescription</key><string>录制你的语音并转换为输入文字。</string>
 <key>NSHighResolutionCapable</key><true/>
