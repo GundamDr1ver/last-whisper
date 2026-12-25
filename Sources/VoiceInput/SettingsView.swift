@@ -419,11 +419,12 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                         }
                         switch state {
-                        case .downloading(let progress, let done, let total):
+                        case .downloading(let progress, let done, let total, let bps):
                             HStack(spacing: 6) {
                                 ProgressView(value: progress)
-                                    .frame(maxWidth: 160)
-                                Text("\(Int(progress * 100))% (\(ByteCountFormatter.string(fromByteCount: done, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file)))")
+                                    .frame(maxWidth: 140)
+                                let speed = bps > 0 ? " · \(ByteCountFormatter.string(fromByteCount: Int64(bps), countStyle: .file))/s" : ""
+                                Text("\(Int(progress * 100))% (\(ByteCountFormatter.string(fromByteCount: done, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file)))\(speed)")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }

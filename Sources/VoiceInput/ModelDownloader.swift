@@ -3,17 +3,24 @@ import CryptoKit
 
 enum ModelDownloadState: Equatable, Sendable {
     case notInstalled
-    case downloading(progress: Double, downloadedBytes: Int64, totalBytes: Int64)
+    case downloading(progress: Double, downloadedBytes: Int64, totalBytes: Int64, bytesPerSecond: Double)
     case verifying(file: String)
     case installed
     case paused(progress: Double, downloadedBytes: Int64, totalBytes: Int64)
     case failed(message: String)
 }
 
-/// Manages selective downloading, resumable `.part` files, SHA256 verification,
-/// and deletion for say-it official model packs.
-/// Matches say-it's `model_download.rs`: sends `User-Agent: SayIt` for ModelScope,
-/// supports HTTP Range resume, single-flight per pack ID, and atomic install.
+/// High-speed downloader for say-it official ModelScope model packs.
+///
+/// Key optimizations vs. naive `AsyncBytes` loop:
+/// 1. Uses `URLSessionDataDelegate` / `URLSessionDownloadTask` with raw `Data` buffers
+///    (zero per-byte async iterator overhead).
+/// 2. Connects directly to `modelscope.cn` (`connectionProxyDictionary = [:]`) to avoid
+///    routing domestic traffic through a slow overseas system proxy, falling back to the
+///    system proxy if direct connection fails.
+/// 3. Splits files >= 8 MB into up to 6 concurrent HTTP `Range` connections for maximum
+///    domestic CDN throughput, with automatic single-stream fallback.
+/// 4. Sends `User-Agent: SayIt` (required by ModelScope to avoid HTTP 403 on large files).
 @MainActor
 final class ModelDownloadManager: ObservableObject {
     static let shared = ModelDownloadManager()
@@ -100,7 +107,8 @@ final class ModelDownloadManager: ObservableObject {
         states[pack.id] = .downloading(
             progress: total > 0 ? Double(initial) / Double(total) : 0,
             downloadedBytes: initial,
-            totalBytes: total
+            totalBytes: total,
+            bytesPerSecond: 0
         )
         let task = Task { [weak self] in
             do {
@@ -142,6 +150,25 @@ final class ModelDownloadManager: ObservableObject {
         states[pack.id] = .notInstalled
     }
 
+    // MARK: - Fast Download Implementation
+
+    private static let parallelThreshold: Int64 = 8 * 1024 * 1024 // 8 MB
+    private static let segmentCount = 6
+
+    private static func makeSession(direct: Bool) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 3600
+        config.httpMaximumConnectionsPerHost = 8
+        config.waitsForConnectivity = false
+        config.httpAdditionalHeaders = ["User-Agent": "SayIt"]
+        if direct {
+            // Bypass system proxy so domestic ModelScope CDN connects directly at full speed.
+            config.connectionProxyDictionary = [:]
+        }
+        return URLSession(configuration: config)
+    }
+
     private static func downloadPack(
         _ pack: ModelPackSpec,
         onState: @escaping @Sendable (ModelDownloadState) -> Void
@@ -151,12 +178,6 @@ final class ModelDownloadManager: ObservableObject {
         let fm = FileManager.default
         let totalPackBytes = pack.totalBytes
         var completedBytes: Int64 = 0
-
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 60
-        config.timeoutIntervalForResource = 3600
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
 
         for file in pack.files {
             try Task.checkCancellation()
@@ -170,69 +191,31 @@ final class ModelDownloadManager: ObservableObject {
                 throw Failure("无效的模型下载地址：\(file.path)")
             }
             let part = dir.appendingPathComponent(file.path + ".part")
-            var offset: Int64 = 0
-            if let existing = (try? fm.attributesOfItem(atPath: part.path))?[.size] as? NSNumber {
-                offset = existing.int64Value
-                if offset >= file.sizeBytes {
-                    try? fm.removeItem(at: part)
-                    offset = 0
-                }
-            }
+            let tracker = SpeedTracker(baseBytes: completedBytes, totalBytes: totalPackBytes, onState: onState)
 
-            var request = URLRequest(url: url)
-            request.setValue("SayIt", forHTTPHeaderField: "User-Agent")
-            if offset > 0 {
-                request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
-            }
-
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                throw Failure("模型下载无响应：\(file.path)")
-            }
-            if http.statusCode == 416 {
-                try? fm.removeItem(at: part)
-                throw Failure("断点续传位置无效，请重试下载。")
-            }
-            guard (200..<300).contains(http.statusCode) else {
-                throw Failure("模型下载失败（HTTP \(http.statusCode)）：\(file.path)")
-            }
-            if http.statusCode == 200 && offset > 0 {
-                try? fm.removeItem(at: part)
-                offset = 0
-            }
-            if !fm.fileExists(atPath: part.path) {
-                fm.createFile(atPath: part.path, contents: nil)
-            }
-            let handle = try FileHandle(forWritingTo: part)
-            defer { try? handle.close() }
-            if offset > 0 { try handle.seekToEnd() } else { try handle.truncate(atOffset: 0) }
-
-            var buffer = Data()
-            buffer.reserveCapacity(64 * 1024)
-            var currentBytes = offset
-            var lastReport = Date.distantPast
-
-            for try await byte in bytes {
-                buffer.append(byte)
-                if buffer.count >= 64 * 1024 {
-                    try Task.checkCancellation()
-                    try handle.write(contentsOf: buffer)
-                    currentBytes += Int64(buffer.count)
-                    buffer.removeAll(keepingCapacity: true)
-                    let now = Date()
-                    if now.timeIntervalSince(lastReport) >= 0.1 {
-                        lastReport = now
-                        let totalSoFar = completedBytes + currentBytes
-                        let progress = totalPackBytes > 0 ? min(1.0, Double(totalSoFar) / Double(totalPackBytes)) : 0
-                        onState(.downloading(progress: progress, downloadedBytes: totalSoFar, totalBytes: totalPackBytes))
+            // Prefer direct connection for modelscope.cn; fall back to system proxy on failure.
+            let modes = url.host?.lowercased().contains("modelscope") == true ? [true, false] : [false, true]
+            var lastError: Error?
+            var succeeded = false
+            for direct in modes {
+                try Task.checkCancellation()
+                do {
+                    if file.sizeBytes >= parallelThreshold {
+                        try await downloadParallel(url: url, part: part, totalSize: file.sizeBytes, direct: direct, tracker: tracker)
+                    } else {
+                        try await downloadSingle(url: url, part: part, totalSize: file.sizeBytes, direct: direct, tracker: tracker)
                     }
+                    succeeded = true
+                    break
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    lastError = error
                 }
             }
-            if !buffer.isEmpty {
-                try handle.write(contentsOf: buffer)
-                currentBytes += Int64(buffer.count)
+            guard succeeded else {
+                throw lastError ?? Failure("模型下载失败：\(file.path)")
             }
-            try handle.close()
 
             onState(.verifying(file: file.path))
             let digest = try sha256(of: part)
@@ -246,16 +229,355 @@ final class ModelDownloadManager: ObservableObject {
         }
     }
 
+    private static func downloadSingle(
+        url: URL,
+        part: URL,
+        totalSize: Int64,
+        direct: Bool,
+        tracker: SpeedTracker
+    ) async throws {
+        let session = makeSession(direct: direct)
+        defer { session.finishTasksAndInvalidate() }
+        var req = URLRequest(url: url)
+        req.setValue("SayIt", forHTTPHeaderField: "User-Agent")
+        let delegate = SingleFileDelegate(partURL: part, totalSize: totalSize, tracker: tracker)
+        try await delegate.run(request: req, session: session)
+    }
+
+    private static func downloadParallel(
+        url: URL,
+        part: URL,
+        totalSize: Int64,
+        direct: Bool,
+        tracker: SpeedTracker
+    ) async throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: part.path) {
+            fm.createFile(atPath: part.path, contents: nil)
+        }
+        let prealloc = try FileHandle(forWritingTo: part)
+        try prealloc.truncate(atOffset: UInt64(totalSize))
+        try prealloc.close()
+
+        let chunkSize = (totalSize + Int64(segmentCount) - 1) / Int64(segmentCount)
+        let ranges: [(Int64, Int64)] = (0..<segmentCount).compactMap { index in
+            let start = Int64(index) * chunkSize
+            guard start < totalSize else { return nil }
+            let end = min(totalSize - 1, start + chunkSize - 1)
+            return (start, end)
+        }
+
+        let session = makeSession(direct: direct)
+        defer { session.finishTasksAndInvalidate() }
+
+        do {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for (start, end) in ranges {
+                    group.addTask {
+                        try Task.checkCancellation()
+                        var req = URLRequest(url: url)
+                        req.setValue("SayIt", forHTTPHeaderField: "User-Agent")
+                        req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+                        let delegate = RangeSegmentDelegate(
+                            partURL: part,
+                            startOffset: start,
+                            expectedLength: end - start + 1,
+                            tracker: tracker
+                        )
+                        try await delegate.run(request: req, session: session)
+                    }
+                }
+                try await group.waitForAll()
+            }
+        } catch is RangeNotSupportedError {
+            tracker.resetFileProgress()
+            try await downloadSingle(url: url, part: part, totalSize: totalSize, direct: direct, tracker: tracker)
+        }
+    }
+
     private static func sha256(of url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
         while true {
             try Task.checkCancellation()
-            let chunk = try handle.read(upToCount: 1024 * 1024) ?? Data()
+            let chunk = try handle.read(upToCount: 4 * 1024 * 1024) ?? Data()
             if chunk.isEmpty { break }
             hasher.update(data: chunk)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+private struct RangeNotSupportedError: Error {}
+
+private final class SpeedTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private let baseBytes: Int64
+    private let totalBytes: Int64
+    private let onState: @Sendable (ModelDownloadState) -> Void
+    private var fileBytes: Int64 = 0
+    private var lastReport = Date()
+    private var lastBytes: Int64 = 0
+    private var smoothedBPS: Double = 0
+
+    init(baseBytes: Int64, totalBytes: Int64, onState: @escaping @Sendable (ModelDownloadState) -> Void) {
+        self.baseBytes = baseBytes
+        self.totalBytes = totalBytes
+        self.onState = onState
+    }
+
+    func resetFileProgress() {
+        lock.lock()
+        fileBytes = 0
+        lastBytes = 0
+        lastReport = Date()
+        lock.unlock()
+    }
+
+    func add(_ delta: Int64) {
+        lock.lock()
+        fileBytes += delta
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastReport)
+        guard elapsed >= 0.2 else {
+            lock.unlock()
+            return
+        }
+        let deltaBytes = fileBytes - lastBytes
+        let instantBPS = Double(deltaBytes) / elapsed
+        smoothedBPS = smoothedBPS == 0 ? instantBPS : (smoothedBPS * 0.65 + instantBPS * 0.35)
+        lastReport = now
+        lastBytes = fileBytes
+        let current = baseBytes + fileBytes
+        let progress = totalBytes > 0 ? min(1.0, Double(current) / Double(totalBytes)) : 0
+        let bps = smoothedBPS
+        lock.unlock()
+        onState(.downloading(progress: progress, downloadedBytes: current, totalBytes: totalBytes, bytesPerSecond: bps))
+    }
+}
+
+private final class RangeSegmentDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let partURL: URL
+    private let startOffset: Int64
+    private let expectedLength: Int64
+    private let tracker: SpeedTracker
+    private let lock = NSLock()
+    private var fileHandle: FileHandle?
+    private var received: Int64 = 0
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var task: URLSessionDataTask?
+    private var finished = false
+
+    init(partURL: URL, startOffset: Int64, expectedLength: Int64, tracker: SpeedTracker) {
+        self.partURL = partURL
+        self.startOffset = startOffset
+        self.expectedLength = expectedLength
+        self.tracker = tracker
+    }
+
+    func run(request: URLRequest, session: URLSession) async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                lock.lock()
+                self.continuation = cont
+                let delegateSession = URLSession(configuration: session.configuration, delegate: self, delegateQueue: nil)
+                let task = delegateSession.dataTask(with: request)
+                self.task = task
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            self.lock.lock()
+            let t = self.task
+            self.lock.unlock()
+            t?.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            finish(.failure(Failure("模型下载无响应。")), session: session)
+            completionHandler(.cancel)
+            return
+        }
+        if http.statusCode == 200 {
+            finish(.failure(RangeNotSupportedError()), session: session)
+            completionHandler(.cancel)
+            return
+        }
+        guard http.statusCode == 206 else {
+            finish(.failure(Failure("模型下载失败（HTTP \(http.statusCode)）。")), session: session)
+            completionHandler(.cancel)
+            return
+        }
+        do {
+            let handle = try FileHandle(forWritingTo: partURL)
+            try handle.seek(toOffset: UInt64(startOffset))
+            lock.lock()
+            self.fileHandle = handle
+            lock.unlock()
+            completionHandler(.allow)
+        } catch {
+            finish(.failure(error), session: session)
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        guard !finished, let handle = fileHandle else { lock.unlock(); return }
+        lock.unlock()
+        do {
+            try handle.write(contentsOf: data)
+            lock.lock()
+            received += Int64(data.count)
+            lock.unlock()
+            tracker.add(Int64(data.count))
+        } catch {
+            dataTask.cancel()
+            finish(.failure(error), session: session)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            let isCancel = (error as? URLError)?.code == .cancelled
+            finish(.failure(isCancel ? CancellationError() : error), session: session)
+            return
+        }
+        lock.lock()
+        let got = received
+        lock.unlock()
+        guard got == expectedLength else {
+            finish(.failure(Failure("分段下载不完整（\(got)/\(expectedLength)）。")), session: session)
+            return
+        }
+        finish(.success(()), session: session)
+    }
+
+    private func finish(_ result: Result<Void, Error>, session: URLSession) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        finished = true
+        let handle = fileHandle
+        fileHandle = nil
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        try? handle?.close()
+        session.finishTasksAndInvalidate()
+        switch result {
+        case .success: cont?.resume()
+        case .failure(let err): cont?.resume(throwing: err)
+        }
+    }
+}
+
+private final class SingleFileDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let partURL: URL
+    private let totalSize: Int64
+    private let tracker: SpeedTracker
+    private let lock = NSLock()
+    private var fileHandle: FileHandle?
+    private var received: Int64 = 0
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var task: URLSessionDataTask?
+    private var finished = false
+
+    init(partURL: URL, totalSize: Int64, tracker: SpeedTracker) {
+        self.partURL = partURL
+        self.totalSize = totalSize
+        self.tracker = tracker
+    }
+
+    func run(request: URLRequest, session: URLSession) async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                lock.lock()
+                self.continuation = cont
+                let delegateSession = URLSession(configuration: session.configuration, delegate: self, delegateQueue: nil)
+                let task = delegateSession.dataTask(with: request)
+                self.task = task
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            self.lock.lock()
+            let t = self.task
+            self.lock.unlock()
+            t?.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            finish(.failure(Failure("模型下载失败（HTTP \(code)）。")), session: session)
+            completionHandler(.cancel)
+            return
+        }
+        do {
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: partURL.path) { fm.createFile(atPath: partURL.path, contents: nil) }
+            let handle = try FileHandle(forWritingTo: partURL)
+            try handle.truncate(atOffset: 0)
+            lock.lock()
+            self.fileHandle = handle
+            lock.unlock()
+            completionHandler(.allow)
+        } catch {
+            finish(.failure(error), session: session)
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        guard !finished, let handle = fileHandle else { lock.unlock(); return }
+        lock.unlock()
+        do {
+            try handle.write(contentsOf: data)
+            lock.lock()
+            received += Int64(data.count)
+            lock.unlock()
+            tracker.add(Int64(data.count))
+        } catch {
+            dataTask.cancel()
+            finish(.failure(error), session: session)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            let isCancel = (error as? URLError)?.code == .cancelled
+            finish(.failure(isCancel ? CancellationError() : error), session: session)
+            return
+        }
+        lock.lock()
+        let got = received
+        lock.unlock()
+        guard got == totalSize else {
+            finish(.failure(Failure("文件下载不完整（\(got)/\(totalSize)）。")), session: session)
+            return
+        }
+        finish(.success(()), session: session)
+    }
+
+    private func finish(_ result: Result<Void, Error>, session: URLSession) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        finished = true
+        let handle = fileHandle
+        fileHandle = nil
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        try? handle?.close()
+        session.finishTasksAndInvalidate()
+        switch result {
+        case .success: cont?.resume()
+        case .failure(let err): cont?.resume(throwing: err)
+        }
     }
 }
