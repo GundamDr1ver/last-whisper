@@ -31,7 +31,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.4.6</string>
 <key>CFBundleVersion</key><string>20</string>
-<key>LSUIElement</key><true/>
+<key>LSUIElement</key><false/>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSMicrophoneUsageDescription</key><string>录制你的语音并转换为输入文字。</string>
 <key>NSHighResolutionCapable</key><true/>

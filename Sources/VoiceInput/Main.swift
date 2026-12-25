@@ -76,6 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         registerHotKey()
         configureStatusItem()
+        openSettings()
         observation = model.$phase.receive(on: RunLoop.main).sink { [weak self] phase in
             self?.updatePanel(phase)
             self?.updateStatusItem()
@@ -167,6 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func toggleDictation() { model.toggle() }
     @objc private func openSettings() {
         AppLog.shared.info("Open settings requested")
+        NSApp.setActivationPolicy(.regular)
         if let settingsWindow {
             NSApp.activate(ignoringOtherApps: true)
             settingsWindow.makeKeyAndOrderFront(nil)
@@ -303,6 +305,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             AppLog.shared.info("RegisterEventHotKey succeeded key=F13")
         }
+    }
+    func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === settingsWindow {
+            // Switch back to accessory so the Dock indicator dot disappears while keeping the app running.
+            // Clicking the Dock icon (when kept in Dock) invokes applicationShouldHandleReopen.
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openSettings()
+        return true
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

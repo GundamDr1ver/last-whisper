@@ -16,7 +16,7 @@
   - **在线**：不预设厂商，手动填写接口地址、模型名称、API 密钥及可选 JSON 其他参数，按模型类型区分调用：
     - `OpenAI 兼容 (Chat Completions)`（`input_audio` + SSE 流式）
     - `OpenAI Audio (Transcriptions)`（`multipart/form-data`）
-    - `Anthropic / A社 (Messages)`（`x-api-key` + `anthropic-version`）
+    - `Anthropic (Messages)`（`x-api-key` + `anthropic-version`）
     - `Gemini (generateContent)`（`x-goog-api-key` + `inlineData`）
 
 - **润色模型（独立切换本地 / 在线，可开关）**
@@ -25,7 +25,7 @@
     - `SayIt-Polish 1.7B（轻量）`（Q5_K_M）
     - `SayIt-Polish 4B（均衡）`（Q4_K_M）
     - `SayIt-Polish 9B（旗舰）`（Q4_K_M）
-  - **在线**：不预设厂商，支持 `OpenAI 兼容`、`Anthropic / A社`、`Gemini` 三种请求格式及可选 JSON 其他参数。
+  - **在线**：不预设厂商，支持 `OpenAI 兼容`、`Anthropic`、`Gemini` 三种请求格式及可选 JSON 其他参数。
   - 润色失败或超时时自动回退至清理后的 ASR 原文，避免丢失语音内容。
 
 - **本地后处理规则**

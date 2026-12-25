@@ -21,7 +21,7 @@ enum APIFormat: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .openaiChat: return "OpenAI 兼容 (Chat Completions)"
         case .openaiAudio: return "OpenAI Audio (Transcriptions)"
-        case .anthropic: return "Anthropic / A社 (Messages)"
+        case .anthropic: return "Anthropic (Messages)"
         case .gemini: return "Gemini (generateContent)"
         }
     }

@@ -115,7 +115,7 @@ final class SayItIntegrationTests: XCTestCase {
         XCTAssertEqual(oaiBody["temperature"] as? Double, 0.15)
         XCTAssertEqual(oaiBody["stream"] as? Bool, true)
 
-        // Anthropic (A社) format
+        // Anthropic format
         s.polishAPIFormat = .anthropic
         s.polishEndpoint = "https://api.example.com/v1/messages"
         let antReq = try CloudClient.makePolishRequest(text: "你好", settings: s, key: "ant-test")
