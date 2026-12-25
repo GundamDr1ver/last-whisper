@@ -1,5 +1,5 @@
 {
-  "version": "0.4.7",
+  "version": "0.4.8",
   "date": "2026-12-26",
   "automatedTests": {
     "total": 52,
@@ -65,6 +65,18 @@
     "userTemplateSHA256": "b99694e3621df78c28a7b0fc828aa6d996767bc88a8781acacf650dd6c5a7771",
     "placeholders": ["{{app_name}}", "{{app_scene}}", "{{window_title}}", "{{text}}"]
   },
+  "settingsWindow": {
+    "smoke": "--settings-window-smoke on the built app bundle",
+    "success": true,
+    "initialPolicy": "accessory",
+    "openPolicy": "regular",
+    "closedPolicy": "accessory",
+    "reopenedPolicy": "regular",
+    "opened": true,
+    "closed": true,
+    "handledReopen": true,
+    "reopened": true
+  },
   "verified": [
     "ASR mode switches between online and local; local mode does not require an ASR key",
     "Qwen3-ASR, VibeVoice and Whisper download through the production manager, then pass fixed-size and SHA-256 validation",
@@ -80,6 +92,8 @@
     "Polish validation rejects malformed JSON and requires the polish key only when enabled",
     "Polish failure falls back to number-normalized ASR text instead of delivering a partial result",
     "Settings UI renders online/local ASR modes and the complete default MiMo parameters",
+    "The settings window switches from accessory to regular activation when opened, returns to accessory when closed, and reopens on the Dock reopen event",
+    "Browser app context and its window title are passed into the rendered polish prompt",
     "Clean app rebuild removes stale helper artifacts left by older branches",
     "The built app bundle passes strict code-signature verification (ad-hoc, not notarized)"
   ],

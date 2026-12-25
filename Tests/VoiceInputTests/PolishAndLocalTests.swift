@@ -138,6 +138,15 @@ final class PolishAndLocalTests: XCTestCase {
         XCTAssertEqual(PolishPrompt.scene(for: "ChatGPT"), "AI 对话")
         XCTAssertEqual(PolishPrompt.scene(for: "Notes"), "写作")
         XCTAssertEqual(PolishPrompt.scene(for: "Unknown App"), "通用")
+
+        let browser = PolishPrompt.makeContext(
+            appName: "Google Chrome",
+            windowTitle: "GitHub - GundamDr1ver/last-whisper: macOS dictation"
+        )
+        let browserPrompt = PolishPrompt.render(text: "请整理这一段。", context: browser)
+        XCTAssertEqual(browser.appScene, "浏览器")
+        XCTAssertTrue(browserPrompt.user.contains("当前应用：Google Chrome（预设分类：浏览器）"))
+        XCTAssertTrue(browserPrompt.user.contains("窗口标题：GitHub - GundamDr1ver/last-whisper: macOS dictation"))
     }
 
     func testOpenAIRequestCarriesPromptDefaultsAndDefaultExtraParams() throws {
@@ -159,6 +168,7 @@ final class PolishAndLocalTests: XCTestCase {
         XCTAssertEqual(messages[0]["content"] as? String, PolishPrompt.system)
         let user = try XCTUnwrap(messages[1]["content"] as? String)
         XCTAssertTrue(user.contains("当前应用：WeChat（预设分类：聊天）"))
+        XCTAssertTrue(user.contains("窗口标题：小明"))
         XCTAssertTrue(user.contains("嗯明天见"))
     }
 

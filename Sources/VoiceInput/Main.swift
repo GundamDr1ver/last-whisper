@@ -84,6 +84,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             return
         }
+        if ProcessInfo.processInfo.arguments.contains("--settings-window-smoke") {
+            Task { @MainActor in
+                await runSettingsWindowSmoke()
+                NSApp.terminate(nil)
+            }
+            return
+        }
         registerHotKey()
         configureStatusItem()
         observation = model.$phase.receive(on: RunLoop.main).sink { [weak self] phase in
@@ -177,6 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func toggleDictation() { model.toggle() }
     @objc private func openSettings() {
         AppLog.shared.info("Open settings requested")
+        NSApp.setActivationPolicy(.regular)
         if let settingsWindow {
             NSApp.activate(ignoringOtherApps: true)
             settingsWindow.makeKeyAndOrderFront(nil)
@@ -316,6 +324,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             AppLog.shared.error("RegisterEventHotKey failed status=\(result)")
         } else {
             AppLog.shared.info("RegisterEventHotKey succeeded key=F13")
+        }
+    }
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
+        // Drop the running indicator while keeping the app ready for its global hotkey.
+        NSApp.setActivationPolicy(.accessory)
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openSettings()
+        return true
+    }
+    private func runSettingsWindowSmoke() async {
+        func policyName(_ policy: NSApplication.ActivationPolicy) -> String {
+            switch policy {
+            case .regular: return "regular"
+            case .accessory: return "accessory"
+            case .prohibited: return "prohibited"
+            @unknown default: return "unknown"
+            }
+        }
+        NSApp.setActivationPolicy(.accessory)
+        try? await Task.sleep(for: .milliseconds(150))
+        let initialPolicy = NSApp.activationPolicy()
+        openSettings()
+        try? await Task.sleep(for: .milliseconds(350))
+        let openPolicy = NSApp.activationPolicy()
+        let opened = settingsWindow?.isVisible == true
+        settingsWindow?.close()
+        try? await Task.sleep(for: .milliseconds(350))
+        let closedPolicy = NSApp.activationPolicy()
+        let closed = settingsWindow?.isVisible == false
+        let handledReopen = applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
+        try? await Task.sleep(for: .milliseconds(350))
+        let reopenedPolicy = NSApp.activationPolicy()
+        let reopened = settingsWindow?.isVisible == true
+        let success = initialPolicy == .accessory
+            && openPolicy == .regular && opened
+            && closedPolicy == .accessory && closed
+            && handledReopen && reopenedPolicy == .regular && reopened
+        let report: [String: Any] = [
+            "success": success,
+            "initialPolicy": policyName(initialPolicy),
+            "openPolicy": policyName(openPolicy),
+            "opened": opened,
+            "closedPolicy": policyName(closedPolicy),
+            "closed": closed,
+            "handledReopen": handledReopen,
+            "reopenedPolicy": policyName(reopenedPolicy),
+            "reopened": reopened
+        ]
+        let path = ProcessInfo.processInfo.environment["VOICEINPUT_SETTINGS_REPORT"]
+            ?? "/private/tmp/speakeasy-settings-window-smoke.json"
+        if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: URL(fileURLWithPath: path))
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
