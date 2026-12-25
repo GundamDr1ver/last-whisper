@@ -1,66 +1,60 @@
 # speakeasy
 
-macOS 菜单栏语音输入。按 F13（F5 映射）开始录音，再按一次停止；录音结束后调用在线 ASR，并直接向当前光标位置输入一次。录音时显示音量悬浮条，前端是圆圈内实心方块的停止图标，不显示实时识别文字。点击整条悬浮窗或长按 F13 约 0.6 秒可取消，丢弃本次录音，不输入或复制文字。短按 F13 在松开时停止并输入。
+极致精简的 macOS 菜单栏语音输入工具。按 F13（F5 映射）开始录音，再按一次停止；录音结束后执行语音识别与润色，并直接向当前光标位置输入一次。
 
-本项目不再包含本地 ASR 模型、模型下载、Whisper、audio.cpp、本地推理运行时或在线润色。
+内部文本清理规则、场景识别、整理程度、提示词模板及本地模型清单均移植自 [say-it](https://github.com/henjicc/say-it)，仅保留**语音识别（ASR）**和**润色（Polish）**核心功能。
 
-## 设置
+## 主要功能
 
-默认语音识别为 MiMo ASR：
+- **语音识别模型（独立切换本地 / 在线）**
+  - **本地**：直接使用 `say-it` 官方模型清单，支持按需选择下载、断点续传、SHA256 校验与删除：
+    - `SenseVoice Small 多语种 INT8`（sherpa-onnx）
+    - `Paraformer Online 中英双语 INT8`（sherpa-onnx）
+    - `Fun-ASR-Nano CTC INT8（无标点）`（sherpa-onnx）
+    - `Qwen3-ASR-0.6B` / `Qwen3-ASR-1.7B`（Q5_K_M，transcribe.cpp）
+    - `Cohere Transcribe 2 Nano`（Q8_0）/ `Cohere Transcribe 2`（Q5_K_M，transcribe.cpp）
+  - **在线**：不预设厂商，手动填写接口地址、模型名称、API 密钥及可选 JSON 其他参数，按模型类型区分调用：
+    - `OpenAI 兼容 (Chat Completions)`（`input_audio` + SSE 流式）
+    - `OpenAI Audio (Transcriptions)`（`multipart/form-data`）
+    - `Anthropic / A社 (Messages)`（`x-api-key` + `anthropic-version`）
+    - `Gemini (generateContent)`（`x-goog-api-key` + `inlineData`）
 
-- 接口：`https://api.xiaomimimo.com/v1/chat/completions`
-- 模型：`mimo-v2.5-asr`
-- 语言：自动
+- **润色模型（独立切换本地 / 在线，可开关）**
+  - 支持 `say-it` 的**整理程度**（`轻` / `中` / `高`）、**场景感知**（`AI 对话` / `代码编辑器` / `终端` / `聊天` / `写作` / `浏览器` / `通用`）与 4 套内置模板（`场景感知润色` / `通用润色` / `精简表达` / `正式表达`）。
+  - **本地**：直接使用 `say-it` 的 `SayIt-Polish v2.2` 模型清单，可按需选择下载：
+    - `SayIt-Polish 1.7B（轻量）`（Q5_K_M）
+    - `SayIt-Polish 4B（均衡）`（Q4_K_M）
+    - `SayIt-Polish 9B（旗舰）`（Q4_K_M）
+  - **在线**：不预设厂商，支持 `OpenAI 兼容`、`Anthropic / A社`、`Gemini` 三种请求格式及可选 JSON 其他参数。
+  - 润色失败或超时时自动回退至清理后的 ASR 原文，避免丢失语音内容。
 
-ASR 的接口地址、模型名均可编辑，也提供千问 ASR 预设。ASR 支持 OpenAI 兼容的音频 `/chat/completions` 以及 `/audio/transcriptions` multipart 接口；聊天接口使用 SSE 流式响应。录音完成后上传一次完整 WAV，不进行分片识别，避免独立分段丢失上下文。
+- **本地后处理规则**
+  - 严格对齐 `say-it` `localRulesEngine.ts` 与 `shared/builtin-punctuation-rule.json`：去除中英文语气词、口吃重复、句首口头禅、多余空格与句首标点，合并连续标点，中英文之间自动加空格。
+  - 不再依赖 WeTextProcessing / C++ / CMake。
 
-ASR 密钥按服务商分别保存。修改密钥只会启用“保存设置”按钮，点击保存后才会写入系统钥匙串服务 `local.voiceinput.api`。账号为 `asr-mimo` 和 `asr-qwen`；设置页提供“清空已保存密钥”按钮。旧 `polish-key` 不再读取。
+- **录音、权限与交互**
+  - 保留原有辅助功能与麦克风权限申请流程、F13 短按开始/停止、长按或点击悬浮条取消。
+  - 停止后检测输入位置是否变化，变化时取消自动粘贴并保留文字到剪贴板；粘贴后自动恢复原剪贴板。
+  - 所有 API 密钥均保存在系统钥匙串（服务名 `local.voiceinput.api`），诊断日志仅记录错误行：`~/.speakeasy/logs/speakeasy.log`。
 
-“保存设置”仅在配置修改时可用，成功后恢复不可用，下次录音生效。ASR API 可使用固定音频测试，测试会产生服务商费用。
+## 本地推理引擎说明
 
-## 在线识别
+本地模型下载目录为 `~/Library/Application Support/speakeasy/models/`。运行本地模型时，应用会在 `Contents/Helpers/` 或 `PATH`（`/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`）中查找对应二进制：
 
-停止录音后先运行无模型的音频能量判定。静音和明显噪音不会上传，也不会产生 ASR 费用。检测到可能的人声后，私有临时 WAV 会上传至配置的 ASR 服务。ASR 返回文字后只执行中文数字规则转换，然后直接输入；不再发送第二段 LLM 请求，也不进行 AI 改写。没有历史记录、遥测或模型下载。
+- `sherpa-onnx-offline` / `sherpa-onnx`（ONNX 语音模型）
+- `transcribe-cli` / `transcribe-cpp`（Qwen3-ASR / Cohere Transcribe 2）
+- `llama-cli` / `sayit-llm`（SayIt-Polish GGUF）
 
-## 录音和输入
+未检测到对应本地引擎时，界面会提示具体缺失的程序，也可随时切换为在线模式。
 
-使用 macOS 自带的 `dt-begin.caf` / `dt-confirm.caf` 原始听写提示音；旧系统资源缺失时才使用附带的 CC0 音效。提示音进入录音前会等待开始音结束，停止收音后才播放结束音。
+## 构建与测试
 
-应用启动阶段只注册菜单栏、快捷键和状态观察。麦克风与数字规则均延迟到第一次实际需要时创建；首次启动不再加载 CoreML、本地 ASR 权重或执行模型下载。这消除了旧版最重的启动路径。
-
-系统休眠前会取消并清理进行中的录音、网络任务和辅助功能事件监听；唤醒后会重置 F13 按键状态和提示音播放器，避免休眠期间丢失松开事件导致后续按键失效。录音时切换麦克风或音频设备也会安全停止并提示重新开始。单次录音上限为 3 分钟，达到上限时立即停止增长，避免长时间未停止造成内存或上传体积失控。
-
-麦克风检测和音频引擎启动在后台执行，并有 2 秒硬超时。没有默认麦克风、格式无效或引擎无响应时会立即取消本次流程、恢复空闲状态、把托盘图标变橙并自动展开状态栏菜单显示原因。
-
-状态栏入口使用原生 `NSStatusItem + NSMenu`，悬浮窗使用独立 AppKit 点击视图，避开 macOS 27 上 SwiftUI NSButton 命中测试触发的 `MainActor.assumeIsolated` 崩溃。准备或识别阶段再次短按 F13 会立即取消，长按仍可取消录音。停止后悬浮窗保持显示到识别和文本粘贴完成，然后约 80ms 快速隐藏。
-
-诊断日志写入 `~/.speakeasy/logs/speakeasy.log`。文件只保留 `[ERROR]` 行；启动时和之后每 24 小时会清理普通运行记录及旧轮换文件，只合并保留错误。错误日志达到 1 MB 时自动轮换。设置页提供“打开日志文件夹”；日志不记录密钥、音频或识别文本。
-
-输入位置在停止时捕获；处理中移动光标、编辑文本或切换应用会取消自动粘贴，保留已识别文字至剪贴板。原剪贴板在粘贴后恢复。首次使用需要麦克风和辅助功能权限；临时签名更新后可能需要重新授权。
-
-## 数字格式
-
-ASR 后会在本机用内置 WeTextProcessing C++ 规则转换明确的中文数字，例如 `八 → 8`、`零点五 → 0.5`、`零点零五 → 0.05`、`零点三点八 → 0.3.8`、`百分之三十 → 30%`。已有阿拉伯数字不重复改写，保留原标点、空格与分段换行。
-
-口头数字串默认转阿拉伯数字：含“零”的两个以上数字（`九零六零 → 9060`、`四零九零 → 4090`、`二零二四 → 2024`）即使紧贴汉字或英文字母也照转，如 `出九零六零xt → 出9060xt`。“七零八落”“五零四散”“零零星星”“三三两两”“一一对应”等成语保留，不含“零”的 `一五一十`、`一二三` 也不转。
-
-逐字母拼读的大写字母串合并成词，不加点或空格：`A.M.D → AMD`、`U.S.A. → USA`、`A M D → AMD`（空格分隔至少三个字母）。小写缩写 `e.g.`、`i.e.`、`a.m.` 与 `0.3.8` 这类版本号保持不变。
-
-仅处理边界、单位、小数点或数字标签明确的片段。使用上游保护词表保留“一起”“三心二意”等表达；“一点意见”“一定”“一方面”等词语，以及“三五百”“十五六”这种模糊范围保持原样，网址和反引号代码片段不转换。没有明确数字语境的表达可能保留中文；暂不转换英文数字词。
-
-小数及版本号按点分段，保留小数位前后零，避免上游时间规则把“零点零五”解释为“00:05”。整数部分复用现成解析器。失败时输入原识别结果并提示，不阻断输入。规则随应用内置，无 Python、联网或在线润色开销。来源、固定版本和许可证见 [WETEXT-NOTICE.md](WETEXT-NOTICE.md)。
-
-## 构建与检查
-
-需要 Apple Silicon、macOS 15+、Xcode 工具链、CMake 3.20+ 和 Git。应用运行不需要 Python。
+需要 Apple Silicon、macOS 15+、Swift 6 / Xcode 工具链（不再需要 Python 或 CMake）。
 
 ```sh
 git clone https://github.com/GundamDr1ver/last-whisper.git
 cd last-whisper
-./Scripts/build-text-normalizer.sh
-./Scripts/build-app.sh
 swift test
+./Scripts/build-app.sh
 open 'build/speakeasy.app'
 ```
-
-`build-text-normalizer.sh` 固定 WeTextProcessing 修订版本并构建小型 C++ 规则运行时；它不是本地 ASR，也不用于生成式推理。
